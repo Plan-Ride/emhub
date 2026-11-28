@@ -32,7 +32,7 @@ const SETTINGS: [(&str, &str, &str); 7] = [
 ];
 const ROLE_MAP: (&str, &str, &str) = ("oidc_role_map", "HUB_OIDC_ROLE_MAP", "");
 
-fn open() -> Result<Connection, String> {
+pub fn open() -> Result<Connection, String> {
     let path = crate::community::db_path();
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| e.to_string())?;
@@ -390,6 +390,10 @@ where
     futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) })
 }
 
+pub fn json_answer(status: u16, body: &Value) -> Response {
+    json_response(status, serde_json::to_vec(body).unwrap_or_default())
+}
+
 pub fn plain(status: u16, body: &'static str) -> Response {
     json_response(status, body.as_bytes().to_vec())
 }
@@ -472,9 +476,16 @@ pub async fn route(method: &axum::http::Method, route: &str, headers: &HeaderMap
 
 /// For comparing with Python (emhub answer): "admin/me" and "admin/allowed" for a given user row.
 pub fn answer(route: &str, q: &HashMap<String, String>, t: Option<&crate::model::Timetable>) -> Result<(u16, Value), String> {
-    let user: Map<String, Value> = serde_json::from_str(q.get("user").map(String::as_str).unwrap_or("{}")).map_err(|e| e.to_string())?;
+    let given: Value = serde_json::from_str(q.get("user").map(String::as_str).unwrap_or("{}")).map_err(|e| e.to_string())?;
+    let signed_in = given.is_object();
+    let user: Map<String, Value> = given.as_object().cloned().unwrap_or_default();
     match route {
         "admin/me" => Ok((200, me(&user)?)),
+        r if r.starts_with("post:admin/") => {
+            let raw = q.get("body").cloned().unwrap_or_default().into_bytes();
+            crate::admin_writes::save(signed_in.then_some(&user), &r["post:admin/".len()..], q.get("ctype").map(String::as_str).unwrap_or("application/json"),
+                                      q.get("origin").map(String::as_str), &raw)
+        }
         r if r.starts_with("admin/view/") => {
             let conn = open()?;
             let query: HashMap<String, String> = serde_json::from_str(q.get("query").map(String::as_str).unwrap_or("{}")).map_err(|e| e.to_string())?;

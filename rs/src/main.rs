@@ -4,6 +4,7 @@
 
 mod admin;
 mod admin_views;
+mod admin_writes;
 mod bugs;
 mod writes;
 mod api;
@@ -53,14 +54,14 @@ async fn main() {
             // an optional third field: the moment to answer at
             let (q, at) = match q.split_once('\t') { Some((q, at)) => (q, at.parse().ok()), None => (q, None) };
             community::set_now(at);
+            if route.starts_with("post:") && std::env::var("HUB_TEST_DB").is_err() {
+                eprintln!("writes are compared only on a copy: set HUB_TEST_DB");
+                std::process::exit(2);
+            }
             let query = api::parse_query(Some(q));
             let answer = match route {
                 "community/delay" => api::community_query(&t, &query),
-                r if r.starts_with("admin/") => admin::answer(r, &query, Some(&t)),
-                r if r.starts_with("post:") && std::env::var("HUB_TEST_DB").is_err() => {
-                    eprintln!("writes are compared only on a copy: set HUB_TEST_DB");
-                    std::process::exit(2);
-                }
+                r if r.starts_with("admin/") || r.starts_with("post:admin/") => admin::answer(r, &query, Some(&t)),
                 "post:submissions" => {
                     let raw = query.get("body").cloned().unwrap_or_default().into_bytes();
                     let ip = query.get("ip").cloned().unwrap_or_default();

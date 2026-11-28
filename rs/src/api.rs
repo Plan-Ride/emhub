@@ -41,7 +41,7 @@ impl Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares,post:admin").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -138,6 +138,15 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
         return error(&hub, 404, "Not found"); // between the two servers only: never passed on from outside
     }
     if let Some(route) = path.strip_prefix("/admin/api/") {
+        if request.method() == Method::POST && hub.routes.iter().any(|x| x == "post:admin") && crate::admin_writes::is_mine(route) {
+            let (route, headers) = (route.to_string(), request.headers().clone());
+            let Ok(raw) = axum::body::to_bytes(request.into_body(), 20_000_000).await else {
+                return error(&hub, 413, "Request too large");
+            };
+            return tokio::task::spawn_blocking(move || crate::admin_writes::save_request(&headers, &route, &raw))
+                .await
+                .unwrap_or_else(|_| error(&hub, 500, "Server error"));
+        }
         let query = parse_query(request.uri().query());
         let tt = hub.timetable.read().unwrap().clone();
         if let Some(response) = crate::admin::route(request.method(), route, request.headers(), &query, &hub.routes, tt).await {
