@@ -233,7 +233,7 @@ fn history_by_stop(runs: &[(String, Vec<(f64, bool, Option<i64>)>)]) -> Vec<i64>
         .collect()
 }
 
-fn trip_history(key: &str) -> Result<Value, String> {
+pub fn trip_history(key: &str) -> Result<Value, String> {
     let reports = history_reports(key)?;
     if reports.len() < HISTORY_MIN_RUNS {
         return Ok(Value::Null);

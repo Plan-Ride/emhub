@@ -60,7 +60,7 @@ fn cell(r: &rusqlite::Row, i: usize) -> rusqlite::Result<Value> {
 }
 
 /// Rows as Python's [dict(r) for r in conn.execute(sql, params)].
-fn rows(conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Map<String, Value>>, String> {
+pub fn rows(conn: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Map<String, Value>>, String> {
     let mut st = conn.prepare(sql).map_err(|e| e.to_string())?;
     let names: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
     let out = st
@@ -412,7 +412,7 @@ fn json_response(status: u16, body: Vec<u8>) -> Response {
 /// A dashboard route Rust answers: Some(response); None: Python's.
 pub async fn route(method: &axum::http::Method, route: &str, headers: &HeaderMap, query: &HashMap<String, String>, enabled: &[String]) -> Option<Response> {
     let get = method == axum::http::Method::GET;
-    if !get || !enabled.iter().any(|r| r == &format!("admin/{route}")) {
+    if !get || !enabled.iter().any(|r| r == &format!("admin/{}", crate::admin_views::pattern(route))) {
         return None;
     }
     let user = match current_user(headers) {
@@ -436,13 +436,36 @@ pub async fn route(method: &axum::http::Method, route: &str, headers: &HeaderMap
                 return None;
             }
         }),
-        _ => match view(&conn, route, query)? {
-            Ok(v) => Some(json_response(200, serde_json::to_vec(&v).unwrap())),
-            Err(e) => {
-                eprintln!("[emhub-rs] admin/{route}: {e}");
-                None
+        _ => {
+            if let Some(v) = view(&conn, route, query) {
+                return match v {
+                    Ok(v) => Some(json_response(200, serde_json::to_vec(&v).unwrap())),
+                    Err(e) => {
+                        eprintln!("[emhub-rs] admin/{route}: {e}");
+                        None
+                    }
+                };
             }
-        },
+            let range = headers.get("range").and_then(|v| v.to_str().ok());
+            match crate::admin_views::view(&conn, &user, route, query, range)? {
+                Ok(crate::admin_views::Answer::Json(status, v)) => Some(json_response(status, serde_json::to_vec(&v).unwrap())),
+                Ok(crate::admin_views::Answer::Bytes(status, data, mime, extra)) => {
+                    let mut r = json_response(status, data);
+                    let h = r.headers_mut();
+                    h.insert("content-type", HeaderValue::from_str(&mime).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+                    for (k, v) in extra {
+                        if let Ok(v) = HeaderValue::from_str(&v) {
+                            h.insert(k, v);
+                        }
+                    }
+                    Some(r)
+                }
+                Err(e) => {
+                    eprintln!("[emhub-rs] admin/{route}: {e}");
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -454,8 +477,16 @@ pub fn answer(route: &str, q: &HashMap<String, String>) -> Result<(u16, Value), 
         r if r.starts_with("admin/view/") => {
             let conn = open()?;
             let query: HashMap<String, String> = serde_json::from_str(q.get("query").map(String::as_str).unwrap_or("{}")).map_err(|e| e.to_string())?;
-            match view(&conn, &r["admin/view/".len()..], &query) {
-                Some(v) => Ok((200, v?)),
+            let route = &r["admin/view/".len()..];
+            if let Some(v) = view(&conn, route, &query) {
+                return Ok((200, v?));
+            }
+            match crate::admin_views::view(&conn, &user, route, &query, q.get("range").map(String::as_str)) {
+                Some(Ok(crate::admin_views::Answer::Json(status, v))) => Ok((status, v)),
+                Some(Ok(crate::admin_views::Answer::Bytes(status, data, mime, extra))) => {
+                    Ok((status, json!({"bytes": data.len(), "hash": format!("{:x}", Sha256::digest(&data)), "mime": mime, "headers": extra.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>()})))
+                }
+                Some(Err(e)) => Err(e),
                 None => Ok((404, json!({"error": "Not found"}))),
             }
         }

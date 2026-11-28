@@ -3,6 +3,7 @@
 //! to the Python emHUB (HUB_BACKEND, 127.0.0.1:8081), WebSockets and event streams included.
 
 mod admin;
+mod admin_views;
 mod api;
 mod community;
 mod fares;

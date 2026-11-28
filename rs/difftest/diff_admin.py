@@ -94,3 +94,52 @@ with open(f"{out}/queries2.txt", "w", encoding="utf-8") as f:
 with open(f"{out}/python2.jsonl", "w", encoding="utf-8") as f:
     f.writelines(json.dumps(a, ensure_ascii=False) + "\n" for a in a2)
 print("round 2:", len(q2), "views,", sum(len(a[1]) if isinstance(a[1], list) else 1 for a in a2), "rows/answers")
+
+# Round 3: bug details (with images and video), community, admins, settings
+import hashlib  # noqa: E402
+
+
+def view_any(user, route, query, range_=None):
+    h = handler(user)
+    if range_:
+        h.headers["Range"] = range_
+    h.admin_api("GET", route, query)
+    head, body = h.wfile.getvalue().split(b"\r\n\r\n", 1)
+    lines = head.decode().split("\r\n")
+    status, headers = int(lines[0].split(" ")[1]), [x.split(": ", 1) for x in lines[1:]]
+    ctype = next((v for k, v in headers if k == "Content-Type"), "")
+    if ctype.startswith("application/json"):
+        return [status, json.loads(body)]
+    keep = [f"{k}: {v}" for k, v in headers if k in ("Cache-Control", "Content-Security-Policy", "Accept-Ranges", "Content-Disposition", "Content-Range")]
+    return [status, {"bytes": len(body), "hash": hashlib.sha256(body).hexdigest(), "mime": ctype, "headers": keep}]
+
+
+with hub.db() as conn:
+    bugs = [r[0] for r in conn.execute("SELECT id FROM bugs ORDER BY id")]
+    images = [(r[0], r[1]) for r in conn.execute("SELECT bug_id, id FROM bug_images")]
+    trips = [r[0] for r in conn.execute("SELECT DISTINCT trip_key FROM community_reports ORDER BY created_at DESC LIMIT 20")]
+    days = [r[0] for r in conn.execute("SELECT DISTINCT date(created_at, 'unixepoch') FROM community_reports ORDER BY 1 DESC LIMIT 6")]
+videos = [b for b in bugs if hub.video_of(b)]
+asks = [(f"bugs/{b}", {}) for b in bugs] + [(f"bugs/{b}/images/{i}", {}) for b, i in images] + [("bugs/99999", {}), (f"bugs/{bugs[0]}/images/99999", {})]
+asks += [(f"bugs/{b}/video", {}) for b in videos] + [(f"bugs/{bugs[0]}/video", {})]
+ranges = [(f"bugs/{b}/video", r) for b in videos[:3] for r in ("bytes=0-1023", "bytes=1000-", "bytes=-500", "bytes=999999999-", "bytes=x")]
+asks += [("community/trips", {}), ("community/trips", {"day": "x"}), ("community/reports", {})]
+asks += [("community/trips", {"day": d}) for d in days] + [("community/trips", {"day": days[0], "line": "33"})] + [("community/reports", {"trip": t}) for t in trips]
+asks += [("community/stats", {}), ("community/stats", {"days": "7"}), ("community/stats", {"days": "0"}), ("community/stats", {"days": "999"}), ("community/stats", {"days": "x"})]
+asks += [("admins", {}), ("settings", {})]
+q3, a3 = [], []
+hub.now = lambda: NOW3
+import time  # noqa: E402
+NOW3 = int(time.time())
+open(f"{out}/now.txt", "w").write(str(NOW3))
+for route, query in asks:
+    q3.append((f"admin/view/{route}", urllib.parse.urlencode({"user": json.dumps(admin), "query": json.dumps(query)})))
+    a3.append(view_any(admin, route, query))
+for route, r in ranges:
+    q3.append((f"admin/view/{route}", urllib.parse.urlencode({"user": json.dumps(admin), "query": "{}", "range": r})))
+    a3.append(view_any(admin, route, {}, r))
+with open(f"{out}/queries3.txt", "w", encoding="utf-8") as f:
+    f.writelines(f"{r}\t{x}\n" for r, x in q3)
+with open(f"{out}/python3.jsonl", "w", encoding="utf-8") as f:
+    f.writelines(json.dumps(a, ensure_ascii=False) + "\n" for a in a3)
+print("round 3:", len(q3), "views;", len(bugs), "bugs,", len(images), "images,", len(videos), "videos")
