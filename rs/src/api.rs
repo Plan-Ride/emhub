@@ -37,7 +37,7 @@ impl Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -122,7 +122,8 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
     }
     if let Some(route) = path.strip_prefix("/admin/api/") {
         let query = parse_query(request.uri().query());
-        if let Some(response) = crate::admin::route(request.method(), route, request.headers(), &query, &hub.routes).await {
+        let tt = hub.timetable.read().unwrap().clone();
+        if let Some(response) = crate::admin::route(request.method(), route, request.headers(), &query, &hub.routes, tt).await {
             return response;
         }
         return proxy::forward(&hub.backend, peer, request).await;

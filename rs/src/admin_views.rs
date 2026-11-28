@@ -261,7 +261,10 @@ pub enum Answer {
 }
 
 /// The views of this module; None: not one of them.
-pub fn view(conn: &Connection, user: &Map<String, Value>, route: &str, q: &HashMap<String, String>, range: Option<&str>) -> Option<Result<Answer, String>> {
+pub fn view(conn: &Connection, user: &Map<String, Value>, route: &str, q: &HashMap<String, String>, range: Option<&str>, t: Option<&crate::model::Timetable>) -> Option<Result<Answer, String>> {
+    if let Some(a) = view_with_timetable(conn, t, route, q) {
+        return Some(a);
+    }
     let parts: Vec<&str> = route.split('/').collect();
     let run = || -> Result<Answer, String> {
         if parts[0] == "bugs" && parts.len() >= 2 {
@@ -328,4 +331,129 @@ pub fn view(conn: &Connection, user: &Map<String, Value>, route: &str, q: &HashM
         Err(e) if e.is_empty() => None,
         other => Some(other),
     }
+}
+
+/// The station's name for an id, or the id itself (a town, a stop gone from the timetable).
+fn name_of(t: Option<&crate::model::Timetable>, sid: &str) -> String {
+    t.and_then(|t| t.by_id.get(sid).map(|&s| t.names[s as usize].clone())).unwrap_or_else(|| sid.to_string())
+}
+
+/// GET timetable/searches (hub.search_stats): the last `days` days, most searched first.
+fn search_stats(conn: &Connection, t: Option<&crate::model::Timetable>, days: i64) -> Result<Value, String> {
+    let since = (crate::model::local_date(now()) - chrono::Duration::days(days - 1)).format("%Y-%m-%d").to_string();
+    let routes: Vec<Value> = rows(conn, "SELECT a, b, SUM(n) n, SUM(empty) e FROM search_stats WHERE kind='route' AND day>=?1 GROUP BY a, b ORDER BY n DESC LIMIT 400", &[&since])?
+        .into_iter()
+        .map(|r| json!({"from": name_of(t, r["a"].as_str().unwrap_or("")), "to": name_of(t, r["b"].as_str().unwrap_or("")), "searches": r["n"], "empty": r["e"]}))
+        .collect();
+    let stops: Vec<Value> = rows(conn, "SELECT a, SUM(n) n FROM search_stats WHERE kind='stop' AND day>=?1 GROUP BY a ORDER BY n DESC LIMIT 40", &[&since])?
+        .into_iter().map(|r| json!({"text": r["a"], "searches": r["n"]})).collect();
+    let per_day: Vec<Value> = rows(conn, "SELECT day, SUM(n) n, SUM(empty) e FROM search_stats WHERE kind='route' AND day>=?1 GROUP BY day ORDER BY day", &[&since])?
+        .into_iter().map(|r| json!({"day": r["day"], "searches": r["n"], "empty": r["e"]})).collect();
+    let mut order: Vec<String> = Vec::new();
+    let mut places: HashMap<String, i64> = HashMap::new();
+    for r in &routes {
+        for end in ["from", "to"] {
+            let k = r[end].as_str().unwrap_or("").to_string();
+            if !places.contains_key(&k) {
+                order.push(k.clone());
+            }
+            *places.entry(k).or_insert(0) += r["searches"].as_i64().unwrap_or(0);
+        }
+    }
+    let mut top: Vec<(String, i64)> = order.into_iter().map(|k| { let v = places[&k]; (k, v) }).collect();
+    top.sort_by_key(|p| -p.1);
+    let mut empty: Vec<&Value> = routes.iter().filter(|r| crate::model::truthy(r.get("empty"))).collect();
+    empty.sort_by_key(|r| -r["empty"].as_i64().unwrap_or(0));
+    Ok(json!({"days": days, "perDay": per_day, "routes": routes.iter().take(40).collect::<Vec<_>>(),
+              "empty": empty.into_iter().take(40).collect::<Vec<_>>(),
+              "stops": top.into_iter().take(40).map(|(k, v)| json!({"name": k, "searches": v})).collect::<Vec<_>>(), "notFound": stops}))
+}
+
+fn feeds_health(conn: &Connection) -> Result<Value, String> {
+    let mut days: Vec<String> = rows(conn, "SELECT DISTINCT day FROM feed_history ORDER BY day DESC LIMIT 30", &[])?
+        .into_iter().filter_map(|r| r["day"].as_str().map(str::to_string)).collect();
+    days.reverse();
+    let first = days.first().cloned().unwrap_or_default();
+    let mut feeds = Map::new();
+    for r in rows(conn, "SELECT * FROM feed_history WHERE day>=?1 ORDER BY feed, day", &[&first])? {
+        let feed = crate::model::text_of(&r["feed"]);
+        let entry = feeds.entry(feed).or_insert_with(|| json!({}));
+        entry[crate::model::text_of(&r["day"])] = json!({"trips": r["trips"], "alerted": r["alerted"], "result": r["result"]});
+    }
+    let builds: Vec<Value> = rows(conn, "SELECT built, changes FROM build_snapshots ORDER BY built DESC LIMIT 10", &[])?
+        .into_iter()
+        .map(|r| {
+            let changes = r.get("changes").and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or("{}");
+            json!({"built": r["built"], "changes": serde_json::from_str::<Value>(changes).unwrap_or(json!({}))})
+        })
+        .collect();
+    Ok(json!({"days": days, "feeds": feeds, "builds": builds}))
+}
+
+fn lines_view(conn: &Connection, t: Option<&crate::model::Timetable>) -> Result<Value, String> {
+    let mut out = Vec::new();
+    for mut r in rows(conn, "SELECT * FROM admin_lines ORDER BY id DESC", &[])? {
+        let mut data: Value = serde_json::from_str(r.get("data").and_then(Value::as_str).unwrap_or("{}")).map_err(|e| e.to_string())?;
+        let names: Vec<String> = data["stops"].as_array().into_iter().flatten().map(|s| name_of(t, s[0].as_str().unwrap_or(""))).collect();
+        data["stopNames"] = json!(names);
+        r.insert("data".into(), data);
+        out.push(Value::Object(r));
+    }
+    let mut operators: Vec<&str> = t.map(|t| t.trips.iter().map(|x| x.4.as_str()).filter(|o| !o.is_empty()).collect::<HashSet<_>>().into_iter().collect()).unwrap_or_default();
+    operators.sort();
+    Ok(json!({"lines": out, "operators": operators}))
+}
+
+fn submissions(conn: &Connection, t: Option<&crate::model::Timetable>) -> Result<Value, String> {
+    let mut shots: HashMap<i64, Vec<i64>> = HashMap::new();
+    for r in rows(conn, "SELECT id, submission_id FROM submission_images ORDER BY id", &[])? {
+        shots.entry(r["submission_id"].as_i64().unwrap_or(0)).or_default().push(r["id"].as_i64().unwrap_or(0));
+    }
+    let mut out = Vec::new();
+    for mut r in rows(conn, "SELECT * FROM submissions ORDER BY status='new' DESC, id DESC LIMIT 300", &[])? {
+        let mut data: Value = serde_json::from_str(r.get("data").and_then(Value::as_str).unwrap_or("{}")).map_err(|e| e.to_string())?;
+        if r.get("kind").and_then(Value::as_str) == Some("trip") && t.is_some() {
+            let names: Vec<String> = data["stops"].as_array().into_iter().flatten().map(|s| name_of(t, s[0].as_str().unwrap_or(""))).collect();
+            data["stopNames"] = json!(names);
+        }
+        let id = r["id"].as_i64().unwrap_or(0);
+        r.insert("data".into(), data);
+        r.insert("images".into(), json!(shots.get(&id).cloned().unwrap_or_default()));
+        out.push(Value::Object(r));
+    }
+    Ok(json!({"submissions": out}))
+}
+
+/// Views that also read the timetable (station names, operators); None: not one of them.
+pub fn view_with_timetable(conn: &Connection, t: Option<&crate::model::Timetable>, route: &str, q: &HashMap<String, String>) -> Option<Result<Answer, String>> {
+    let parts: Vec<&str> = route.split('/').collect();
+    Some((|| -> Result<Answer, String> {
+        Ok(match route {
+            "timetable/searches" => {
+                let days = match q.get("days") {
+                    None => 30,
+                    Some(d) => d.trim().parse::<i64>().map_err(|_| format!("invalid literal for int() with base 10: '{d}'"))?,
+                };
+                Answer::Json(200, search_stats(conn, t, days.clamp(1, 90))?)
+            }
+            "feeds/health" => Answer::Json(200, feeds_health(conn)?),
+            "lines" => Answer::Json(200, lines_view(conn, t)?),
+            "submissions" => Answer::Json(200, submissions(conn, t)?),
+            _ if parts.len() == 4 && parts[0] == "submissions" && parts[2] == "images" => {
+                let (sub, image) = (parts[1].parse::<i64>().unwrap_or(-1), parts[3].parse::<i64>().unwrap_or(-1));
+                let found: Option<(String, Vec<u8>)> = conn.query_row("SELECT mime, data FROM submission_images WHERE id=?1 AND submission_id=?2", rusqlite::params![image, sub],
+                                                                     |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
+                match found {
+                    Some((mime, data)) => Answer::Bytes(200, data, mime, vec![("Cache-Control", "private, max-age=86400".into()),
+                        ("Content-Security-Policy", "default-src 'none'; sandbox".into()), ("Content-Disposition", format!("inline; filename=\"submission-{}-{}.jpg\"", parts[1], parts[3]))]),
+                    None => Answer::Json(404, json!({"error": "No such image"})),
+                }
+            }
+            _ => return Err(String::new()),
+        })
+    })())
+    .and_then(|r| match r {
+        Err(e) if e.is_empty() => None,
+        other => Some(other),
+    })
 }

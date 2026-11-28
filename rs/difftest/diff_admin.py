@@ -143,3 +143,23 @@ with open(f"{out}/queries3.txt", "w", encoding="utf-8") as f:
 with open(f"{out}/python3.jsonl", "w", encoding="utf-8") as f:
     f.writelines(json.dumps(a, ensure_ascii=False) + "\n" for a in a3)
 print("round 3:", len(q3), "views;", len(bugs), "bugs,", len(images), "images,", len(videos), "videos")
+
+# Round 4: views that also read the timetable (station names, operators): Python loads one, Rust gets its snapshot
+import timetable  # noqa: E402
+hub.load_map_edits()
+timetable.load(hub.GTFS_DIR, hub.gtfs_feeds())
+with open(f"{out}/snapshot.json", "w", encoding="utf-8") as f:
+    json.dump(timetable.snapshot(timetable.current), f, ensure_ascii=False, separators=(",", ":"))
+with hub.db() as conn:
+    shots = [(r[0], r[1]) for r in conn.execute("SELECT submission_id, id FROM submission_images")]
+asks = [("lines", {}), ("submissions", {}), ("feeds/health", {})] + [("timetable/searches", {"days": d}) for d in ("1", "7", "30", "90", "500", "0")]
+asks += [("timetable/searches", {})] + [(f"submissions/{s}/images/{i}", {}) for s, i in shots] + [("submissions/1/images/99999", {})]
+q4, a4 = [], []
+for route, query in asks:
+    q4.append((f"admin/view/{route}", urllib.parse.urlencode({"user": json.dumps(admin), "query": json.dumps(query)})))
+    a4.append(view_any(admin, route, query))
+with open(f"{out}/queries4.txt", "w", encoding="utf-8") as f:
+    f.writelines(f"{r}\t{x}\n" for r, x in q4)
+with open(f"{out}/python4.jsonl", "w", encoding="utf-8") as f:
+    f.writelines(json.dumps(a, ensure_ascii=False) + "\n" for a in a4)
+print("round 4:", len(q4), "views,", len(shots), "submission images")

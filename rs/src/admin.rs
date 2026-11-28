@@ -410,7 +410,8 @@ fn json_response(status: u16, body: Vec<u8>) -> Response {
 }
 
 /// A dashboard route Rust answers: Some(response); None: Python's.
-pub async fn route(method: &axum::http::Method, route: &str, headers: &HeaderMap, query: &HashMap<String, String>, enabled: &[String]) -> Option<Response> {
+pub async fn route(method: &axum::http::Method, route: &str, headers: &HeaderMap, query: &HashMap<String, String>, enabled: &[String],
+                   tt: Option<std::sync::Arc<crate::model::Timetable>>) -> Option<Response> {
     let get = method == axum::http::Method::GET;
     if !get || !enabled.iter().any(|r| r == &format!("admin/{}", crate::admin_views::pattern(route))) {
         return None;
@@ -447,7 +448,7 @@ pub async fn route(method: &axum::http::Method, route: &str, headers: &HeaderMap
                 };
             }
             let range = headers.get("range").and_then(|v| v.to_str().ok());
-            match crate::admin_views::view(&conn, &user, route, query, range)? {
+            match crate::admin_views::view(&conn, &user, route, query, range, tt.as_deref())? {
                 Ok(crate::admin_views::Answer::Json(status, v)) => Some(json_response(status, serde_json::to_vec(&v).unwrap())),
                 Ok(crate::admin_views::Answer::Bytes(status, data, mime, extra)) => {
                     let mut r = json_response(status, data);
@@ -470,7 +471,7 @@ pub async fn route(method: &axum::http::Method, route: &str, headers: &HeaderMap
 }
 
 /// For comparing with Python (emhub answer): "admin/me" and "admin/allowed" for a given user row.
-pub fn answer(route: &str, q: &HashMap<String, String>) -> Result<(u16, Value), String> {
+pub fn answer(route: &str, q: &HashMap<String, String>, t: Option<&crate::model::Timetable>) -> Result<(u16, Value), String> {
     let user: Map<String, Value> = serde_json::from_str(q.get("user").map(String::as_str).unwrap_or("{}")).map_err(|e| e.to_string())?;
     match route {
         "admin/me" => Ok((200, me(&user)?)),
@@ -481,7 +482,7 @@ pub fn answer(route: &str, q: &HashMap<String, String>) -> Result<(u16, Value), 
             if let Some(v) = view(&conn, route, &query) {
                 return Ok((200, v?));
             }
-            match crate::admin_views::view(&conn, &user, route, &query, q.get("range").map(String::as_str)) {
+            match crate::admin_views::view(&conn, &user, route, &query, q.get("range").map(String::as_str), t) {
                 Some(Ok(crate::admin_views::Answer::Json(status, v))) => Ok((status, v)),
                 Some(Ok(crate::admin_views::Answer::Bytes(status, data, mime, extra))) => {
                     Ok((status, json!({"bytes": data.len(), "hash": format!("{:x}", Sha256::digest(&data)), "mime": mime, "headers": extra.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>()})))
