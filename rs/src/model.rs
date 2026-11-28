@@ -42,6 +42,8 @@ impl Trip {
 #[derive(Deserialize)]
 struct Snapshot {
     version: i64,
+    #[serde(default)]
+    built: f64,
     generation: i64,
     first_day: String,
     station_ids: Vec<String>,
@@ -87,6 +89,8 @@ impl std::ops::Deref for Chains {
 
 pub struct Timetable {
     pub generation: i64,
+    /// when Python built it (epoch s): the offline packs' version
+    pub built: f64,
     pub first_day: NaiveDate,
     pub station_ids: Vec<String>,
     pub names: Vec<String>,
@@ -167,6 +171,7 @@ impl Timetable {
         }
         Ok(Timetable {
             generation: snap.generation,
+            built: snap.built,
             first_day: NaiveDate::parse_from_str(&snap.first_day, "%Y-%m-%d").map_err(|e| e.to_string())?,
             search_index: word_index(&snap.words),
             by_id,

@@ -41,7 +41,7 @@ impl Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -176,6 +176,16 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
     let head = request.method() == Method::HEAD;
     let hub2 = hub.clone();
     let route2 = route.clone();
+    if route == "weather" || route == "drive" {
+        let mut response = match extras_query(&route, &query).await {
+            Ok((status, body)) => answer(&hub, status, &body),
+            Err(message) => error(&hub, 400, &message),
+        };
+        if head {
+            *response.body_mut() = Body::empty();
+        }
+        return response;
+    }
     if route == "plan" {
         let mut response = match crate::planapi::plan_answer(tt, query.clone()).await {
             Ok((status, body)) => {
@@ -308,6 +318,15 @@ pub fn timetable_query(t: &Timetable, route: &str, q: &HashMap<String, String>, 
             };
             let empty = crate::live::Gps::default();
             Ok((200, crate::live::bus_answer(t, gps.unwrap_or(&empty), line_id, trip, crate::community::now())))
+        }
+        "offline" => Ok((200, json!({"version": t.built as i64, "regions": crate::extras::REGIONS.iter()
+            .map(|(id, name, bbox)| json!({"id": id, "name": name, "bbox": bbox})).collect::<Vec<_>>()}))),
+        "offline/region" => {
+            let rail = matches!(q.get("rail").map(String::as_str), Some("1" | "true"));
+            match q.get("id").and_then(|id| crate::extras::offline_region(t, id, rail)) {
+                Some(pack) => Ok((200, (*pack).clone())),
+                None => Ok((404, json!({"error": "No such region"}))),
+            }
         }
         "path" => {
             // EM-0064: the roads between a trip's stops, as drawn or snapped: of the stations near each position,
@@ -507,6 +526,36 @@ pub fn community_query(t: &Timetable, q: &HashMap<String, String>) -> Result<(u1
         return Ok((400, json!({"error": "trip is required"})));
     }
     Ok((200, crate::community::community_delay(Some(t), &key)?))
+}
+
+/// GET timetable/weather and timetable/drive (hub.timetable_query): asked of Open-Meteo and OSRM.
+async fn extras_query(route: &str, q: &HashMap<String, String>) -> Result<(u16, Value), String> {
+    let floats = |key: &str, n: usize| -> Vec<f64> {
+        let parts: Vec<&str> = q.get(key).map(String::as_str).unwrap_or("").split(',').take(2).collect();
+        let parsed: Option<Vec<f64>> = parts.iter().map(|x| x.trim().parse::<f64>().ok().map(|f| crate::live::round_to(f, n))).collect();
+        parsed.unwrap_or_default()
+    };
+    if route == "weather" {
+        let (Some(lat), Some(lon)) = (q.get("lat").and_then(|v| v.trim().parse::<f64>().ok()), q.get("lon").and_then(|v| v.trim().parse::<f64>().ok())) else {
+            return Ok((400, json!({"error": "lat and lon are required"})));
+        };
+        if !(47.0 < lat && lat < 51.0 && 16.0 < lon && lon < 23.5) {
+            return Ok((400, json!({"error": "That place is outside Slovakia"})));
+        }
+        return Ok(match crate::extras::weather(lat, lon).await {
+            Some(w) => (200, w),
+            None => (502, json!({"error": "No weather right now"})),
+        });
+    }
+    let (a, b) = (floats("from", 3), floats("to", 4));
+    let ok = |p: &Vec<f64>| p.len() == 2 && 47.0 < p[0] && p[0] < 51.0 && 16.0 < p[1] && p[1] < 23.5;
+    if !ok(&a) || !ok(&b) {
+        return Ok((400, json!({"error": "from and to: lat,lon in Slovakia"})));
+    }
+    Ok(match crate::extras::drive((a[0], a[1]), (b[0], b[1])).await {
+        Ok(Some(seconds)) => (200, json!({"seconds": seconds})),
+        _ => (502, json!({"error": "No route by car"})),
+    })
 }
 
 /// re.fullmatch(r"[^:]+:.+:\d{8}", id)

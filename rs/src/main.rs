@@ -8,6 +8,7 @@ mod bugs;
 mod writes;
 mod api;
 mod community;
+mod extras;
 mod fares;
 mod live;
 mod model;
