@@ -31,13 +31,17 @@ pub struct Hub {
 const LIMIT_PER_HOUR: u32 = 2000; // hub.timetable_limiter
 
 impl Hub {
+    pub fn backend_address(&self) -> &str {
+        self.backend.address()
+    }
+
     pub fn from_env(backend: Backend) -> Hub {
         let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
         Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -46,7 +50,7 @@ impl Hub {
 
     /// hub.RateLimiter: a fixed hour per IP and kind ("timetable" 2000, "p2p" 240, "ask" 240 questions heard).
     fn allow(&self, kind: &str, ip: &str) -> bool {
-        let limit = match kind { "timetable" => LIMIT_PER_HOUR, "report" => 1200, "reporter" => 300, _ => 240 };
+        let limit = match kind { "timetable" => LIMIT_PER_HOUR, "report" => 1200, "reporter" => 300, "bug" => 10, _ => 240 };
         let ip = format!("{kind}|{ip}");
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs_f64();
         let mut hits = self.limiter.lock().unwrap();
@@ -119,6 +123,9 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
         let headers = request.headers().clone();
         let body = axum::body::to_bytes(request.into_body(), 1024).await.unwrap_or_default();
         return crate::admin::internal_publish(peer, &headers, &body);
+    }
+    if path.starts_with("/internal/") {
+        return error(&hub, 404, "Not found"); // between the two servers only: never passed on from outside
     }
     if let Some(route) = path.strip_prefix("/admin/api/") {
         let query = parse_query(request.uri().query());
@@ -324,7 +331,7 @@ pub fn timetable_query(t: &Timetable, route: &str, q: &HashMap<String, String>, 
 }
 
 /// The public API's writes Rust takes (named "post:<route>" in HUB_RS_ROUTES).
-const POSTS: [&str; 2] = ["community/reports", "community/crowd"];
+const POSTS: [&str; 3] = ["community/reports", "community/crowd", "bugs"];
 
 /// A public POST: the app key, the body (Python reads up to 20 MB, then each route its own limit), the route.
 async fn post(hub: &Arc<Hub>, peer: SocketAddr, route: &str, request: Request) -> Response {
@@ -333,20 +340,28 @@ async fn post(hub: &Arc<Hub>, peer: SocketAddr, route: &str, request: Request) -
         return error(hub, 401, "Missing or wrong app key");
     }
     let ip = client_ip(request.headers(), peer);
-    let Ok(raw) = axum::body::to_bytes(request.into_body(), 20_000_000).await else {
+    let limit = if route == "bugs" { 90_000_000 } else { 20_000_000 };
+    let Ok(raw) = axum::body::to_bytes(request.into_body(), limit).await else {
         return error(hub, 413, "Request too large");
     };
     let (hub2, route) = (hub.clone(), route.to_string());
     let result = tokio::task::spawn_blocking(move || {
         let mut allow = |kind: &str, key: &str| hub2.allow(kind, key);
         match route.as_str() {
-            "community/reports" => crate::writes::report(&raw, &mut allow, &ip),
-            _ => crate::writes::crowd(&raw, &mut allow, &ip),
+            "community/reports" => crate::writes::report(&raw, &mut allow, &ip).map(|(s, b)| (s, b, None)),
+            "bugs" => crate::bugs::submit(&raw, &mut allow, &ip),
+            _ => crate::writes::crowd(&raw, &mut allow, &ip).map(|(s, b)| (s, b, None)),
         }
     })
     .await;
     match result {
-        Ok(Ok((status, body))) => answer(hub, status, &body),
+        Ok(Ok((status, body, new_bug))) => {
+            if let Some(id) = new_bug {
+                let backend = hub.backend_address().to_string();
+                tokio::spawn(async move { crate::bugs::ask_for_mails(&backend, id).await });
+            }
+            answer(hub, status, &body)
+        }
         Ok(Err(message)) => error(hub, 400, &message),
         Err(_) => error(hub, 500, "Server error"),
     }

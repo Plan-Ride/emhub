@@ -23,6 +23,10 @@ pub struct Backend {
 }
 
 impl Backend {
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
     pub fn new(address: String) -> Backend {
         Backend { client: Client::builder(TokioExecutor::new()).pool_max_idle_per_host(64).build_http(), address }
     }
@@ -43,6 +47,7 @@ pub async fn forward(backend: &Backend, peer: SocketAddr, mut request: Request) 
         Err(_) => return (StatusCode::BAD_REQUEST, "Bad path").into_response(),
     };
     let headers = request.headers_mut();
+    headers.remove("x-internal-key"); // only the two servers send it to each other
     if !trusted(peer.ip()) {
         headers.remove("cf-connecting-ip");
         headers.remove("x-forwarded-for");

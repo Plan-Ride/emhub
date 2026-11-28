@@ -2610,6 +2610,21 @@ def mail_worker():
                 conn.execute("UPDATE bug_messages SET mail_status=? WHERE id=?", (status, message_id))
 
 
+def bug_created_mails(bug_id):
+    """A new report's mails: to the team that looks after its tab, and the reporter's confirmation (when they left an
+    address). 2.0.0: also asked for by the Rust server, which saves app reports (POST /internal/bug-mails)."""
+    with db() as conn:
+        bug = conn.execute("SELECT * FROM bugs WHERE id=?", (bug_id,)).fetchone()
+    if not bug:
+        return
+    code, feature = bug_code(bug["id"]), bug["kind"] == "feature"
+    queue_mail(staff_mail("ideas" if feature else "bugs"), f"[{code}] {'New suggestion' if feature else 'New bug'}: {bug['title']}",
+               render_template("admin_new_bug", bug_values(bug)))
+    if bug["email"]:
+        queue_mail(bug["email"], user_subject("ack", bug), render_template(user_template("user_ack", bug), bug_values(bug)),
+                   reply_to=setting("mail_reply_to"))
+
+
 def bug_code(bug_id):
     return f"EM-{bug_id:04d}"
 
@@ -3670,6 +3685,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(413, "Request too large", cors=path.startswith("/api/"))
         self._raw = self.rfile.read(length) if length > 0 else b""
         try:
+            if path == "/internal/bug-mails" and method == "POST":
+                # 2.0.0: the Rust server saved an app's report and asks for its mails (only it has the key).
+                given = self.headers.get("X-Internal-Key") or ""
+                if len(INTERNAL_KEY) < 32 or not hmac.compare_digest(given.encode(), INTERNAL_KEY.encode()):
+                    return self.error(404, "Not found")
+                bug_created_mails(int(self.json_body()["id"]))
+                return self.send(204, b"", "text/plain")
             if path.startswith("/api/v1/"):
                 return self.public_api(method, path[len("/api/v1/"):], query)
             if path.startswith("/admin/api/"):
@@ -4221,15 +4243,9 @@ class Handler(BaseHTTPRequestHandler):
             # On disk, not in the database (its daily backups stay small).
             VIDEO_DIR.mkdir(exist_ok=True)
             (VIDEO_DIR / f'{bug["id"]}.{"mov" if video[0] == "video/quicktime" else "mp4"}').write_bytes(video[1])
-        code = bug_code(bug["id"])
-        admin_to = staff_mail("ideas" if kind == "feature" else "bugs")
-        what = "New suggestion" if kind == "feature" else "New bug"
-        queue_mail(admin_to, f"[{code}] {what}: {title}", render_template("admin_new_bug", bug_values(bug)))
-        if email:
-            queue_mail(email, user_subject("ack", bug), render_template(user_template("user_ack", bug), bug_values(bug)),
-                       reply_to=setting("mail_reply_to"))
+        bug_created_mails(bug["id"])
         publish("bugs")
-        self.send(201, {"id": bug["id"], "code": code}, headers=self.cors())
+        self.send(201, {"id": bug["id"], "code": bug_code(bug["id"])}, headers=self.cors())
 
     def submit_submission(self):
         """

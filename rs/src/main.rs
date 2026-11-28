@@ -4,6 +4,7 @@
 
 mod admin;
 mod admin_views;
+mod bugs;
 mod writes;
 mod api;
 mod community;
@@ -57,6 +58,16 @@ async fn main() {
                 r if r.starts_with("post:") && std::env::var("HUB_TEST_DB").is_err() => {
                     eprintln!("writes are compared only on a copy: set HUB_TEST_DB");
                     std::process::exit(2);
+                }
+                "post:bugs" => {
+                    let raw = query.get("body").cloned().unwrap_or_default().into_bytes();
+                    let ip = query.get("ip").cloned().unwrap_or_default();
+                    let mut allow = |kind: &str, key: &str| {
+                        let n = limits.entry(format!("{kind}|{key}")).or_insert(0);
+                        *n += 1;
+                        *n <= 10
+                    };
+                    bugs::submit(&raw, &mut allow, &ip).map(|(s, b, _)| (s, b))
                 }
                 "post:community/reports" | "post:community/crowd" => {
                     let raw = query.get("body").cloned().unwrap_or_default().into_bytes();
