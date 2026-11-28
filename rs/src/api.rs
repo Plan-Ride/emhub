@@ -143,7 +143,8 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
             let Ok(raw) = axum::body::to_bytes(request.into_body(), 20_000_000).await else {
                 return error(&hub, 413, "Request too large");
             };
-            return tokio::task::spawn_blocking(move || crate::admin_writes::save_request(&headers, &route, &raw))
+            let backend = hub.backend_address().to_string();
+            return tokio::task::spawn_blocking(move || crate::admin_writes::save_request(&headers, &route, &raw, &backend))
                 .await
                 .unwrap_or_else(|_| error(&hub, 500, "Server error"));
         }

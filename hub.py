@@ -2625,6 +2625,25 @@ def bug_created_mails(bug_id):
                    reply_to=setting("mail_reply_to"))
 
 
+def reply_mail(conn, message_id, agent, agent_email):
+    """An admin's reply (bug_messages row) to its reporter, in their language (2.0.0: also asked for by the Rust server)."""
+    m = conn.execute("SELECT * FROM bug_messages WHERE id=?", (message_id,)).fetchone()
+    bug = conn.execute("SELECT * FROM bugs WHERE id=?", (m["bug_id"],)).fetchone() if m else None
+    if bug and bug["email"]:
+        values = bug_values(bug, reply_html=paragraphs(m["body"]), agent=agent)
+        queue_mail(bug["email"], user_subject("reply", bug), render_template(user_template("user_reply", bug), values),
+                   message_id, setting("mail_reply_to") or agent_email)
+
+
+def status_mail(conn, message_id):
+    """A report's new status (bug_messages row) to its reporter (2.0.0: also asked for by the Rust server)."""
+    m = conn.execute("SELECT * FROM bug_messages WHERE id=?", (message_id,)).fetchone()
+    bug = conn.execute("SELECT * FROM bugs WHERE id=?", (m["bug_id"],)).fetchone() if m else None
+    if bug and bug["email"]:
+        queue_mail(bug["email"], user_subject("status", bug), render_template(user_template("user_status", bug), bug_values(bug)),
+                   message_id, setting("mail_reply_to"))
+
+
 def bug_code(bug_id):
     return f"EM-{bug_id:04d}"
 
@@ -3685,13 +3704,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(413, "Request too large", cors=path.startswith("/api/"))
         self._raw = self.rfile.read(length) if length > 0 else b""
         try:
-            if path == "/internal/bug-mails" and method == "POST":
-                # 2.0.0: the Rust server saved an app's report and asks for its mails (only it has the key).
+            if path in ("/internal/bug-mails", "/internal/mail", "/internal/reload") and method == "POST":
+                # 2.0.0: the Rust server saved something and asks for its mails, or for what Python keeps in memory to
+                # be read again (only it has the key).
                 given = self.headers.get("X-Internal-Key") or ""
                 if len(INTERNAL_KEY) < 32 or not hmac.compare_digest(given.encode(), INTERNAL_KEY.encode()):
                     return self.error(404, "Not found")
-                bug_created_mails(int(self.json_body()["id"]))
-                return self.send(204, b"", "text/plain")
+                return self.internal(path, self.json_body())
             if path.startswith("/api/v1/"):
                 return self.public_api(method, path[len("/api/v1/"):], query)
             if path.startswith("/admin/api/"):
@@ -3724,6 +3743,35 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             note_error(f"{method} {path}")
             self.error(500, "Server error", cors=path.startswith("/api/"))
+
+    def internal(self, path, data):
+        """The Rust server's requests (keyed, loopback): mails for what it saved; reloading settings, map edits, links."""
+        kind = "bug-created" if path == "/internal/bug-mails" else data.get("kind")
+        if kind == "bug-created":
+            bug_created_mails(int(data["id"]))
+        elif kind == "bug-reply":
+            with db() as conn:
+                reply_mail(conn, int(data["message"]), str(data.get("agent") or ""), str(data.get("agentEmail") or ""))
+        elif kind == "bug-status":
+            with db() as conn:
+                status_mail(conn, int(data["message"]))
+        elif kind == "settings":
+            with _settings_lock:
+                _settings.clear()
+            _discovery.clear()
+            timetable.changed()  # the fares in the snapshot
+        elif kind == "map-edits":
+            load_map_edits()
+            t = timetable.current
+            if t is not None and data.get("apply"):
+                for step in data["apply"]:
+                    {"stations": t.apply_station_edits, "routes": t.apply_routes, "link": t.link}[step]()
+            if data.get("rebuild"):
+                rebuild_timetable()
+            timetable.changed()
+        else:
+            return self.error(400, "kind")
+        return self.send(204, b"", "text/plain")
 
     def signed_post(self, who, route_, query, targets, tab):
         """A signed-in POST: audited, and a map edit's rows written to the history (and to who changed what last)."""
@@ -5584,10 +5632,7 @@ class Handler(BaseHTTPRequestHandler):
                 (bug_id, t, "reply", user["username"], body, "queued"),
             )
             conn.execute("UPDATE bugs SET status=?, updated_at=? WHERE id=?", (status, t, bug_id))
-            bug = conn.execute("SELECT * FROM bugs WHERE id=?", (bug_id,)).fetchone()
-            values = bug_values(bug, reply_html=paragraphs(body), agent=user["username"])
-            queue_mail(bug["email"], user_subject("reply", bug), render_template(user_template("user_reply", bug), values),
-                       cur.lastrowid, setting("mail_reply_to") or user["email"])
+            reply_mail(conn, cur.lastrowid, user["username"], user["email"])
             return self.send(200, {"ok": True})
         if action == "meta":
             # The reporter's language (which emails they get), labels, and the version the fix ships in.
@@ -5627,9 +5672,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             conn.execute("UPDATE bugs SET status=?, updated_at=? WHERE id=?", (status, t, bug_id))
             if notify:
-                bug = conn.execute("SELECT * FROM bugs WHERE id=?", (bug_id,)).fetchone()
-                queue_mail(bug["email"], user_subject("status", bug),
-                           render_template(user_template("user_status", bug), bug_values(bug)), cur.lastrowid, setting("mail_reply_to"))
+                status_mail(conn, cur.lastrowid)
             return self.send(200, {"ok": True})
         self.error(404, "Not found")
 

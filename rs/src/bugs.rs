@@ -45,6 +45,10 @@ fn first_line(text: &str) -> &str {
     text.split(|c| breaks.contains(&c)).next().unwrap_or("")
 }
 
+pub fn email_ok_pub(email: &str) -> bool {
+    email_ok(email)
+}
+
 fn email_ok(email: &str) -> bool {
     // ^[^@\s]+@[^@\s]+\.[^@\s]+$
     let Some((user, domain)) = email.split_once('@') else { return false };

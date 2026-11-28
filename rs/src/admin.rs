@@ -197,6 +197,11 @@ pub fn current_user(headers: &HeaderMap) -> Result<Option<Map<String, Value>>, S
     Ok(row)
 }
 
+/// This sign-in's token hash (the sessions table's key), from the cookie.
+pub fn session_hash(headers: &HeaderMap) -> Option<String> {
+    cookie(headers, "hub_session").map(|t| format!("{:x}", Sha256::digest(t.as_bytes())))
+}
+
 /// A cookie's value as Python's SimpleCookie reads the Cookie header.
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     for header in headers.get_all("cookie") {
@@ -483,8 +488,11 @@ pub fn answer(route: &str, q: &HashMap<String, String>, t: Option<&crate::model:
         "admin/me" => Ok((200, me(&user)?)),
         r if r.starts_with("post:admin/") => {
             let raw = q.get("body").cloned().unwrap_or_default().into_bytes();
+            let mut follow = Vec::new();
+            let session = q.get("session").cloned().unwrap_or_default();
             crate::admin_writes::save(signed_in.then_some(&user), &r["post:admin/".len()..], q.get("ctype").map(String::as_str).unwrap_or("application/json"),
-                                      q.get("origin").map(String::as_str), &raw)
+                                      q.get("origin").map(String::as_str), &raw, &session, &mut follow)
+                .map_or_else(|m| Ok((400, json!({"answer": {"error": m}, "follow": []}))), |(s, b)| Ok((s, json!({"answer": b, "follow": follow}))))
         }
         r if r.starts_with("admin/view/") => {
             let conn = open()?;
