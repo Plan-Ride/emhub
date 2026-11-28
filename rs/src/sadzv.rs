@@ -23,6 +23,19 @@ fn recorded() -> &'static Option<HashMap<String, Value>> {
     })
 }
 
+/// Compact JSON with every object's keys sorted (Python's json.dumps(sort_keys=True), the recorded calls' key).
+fn sorted_json(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            format!("{{{}}}", keys.iter().map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), sorted_json(&m[*k]))).collect::<Vec<_>>().join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(sorted_json).collect::<Vec<_>>().join(",")),
+        other => serde_json::to_string(other).unwrap(),
+    }
+}
+
 type Cache = Mutex<HashMap<String, (Instant, Value)>>;
 
 fn cache() -> &'static Cache {
@@ -33,7 +46,7 @@ fn cache() -> &'static Cache {
 /// One call, kept `ttl` (sadzv._call through _cached; `day` only goes into the cache key). A null body is a GET, as
 /// urllib sends a request without data. Err: sadzv didn't answer.
 async fn call(path: &str, body: Value, ttl: Duration, day: &str) -> Result<Value, String> {
-    let asked = format!("{path}{}", serde_json::to_string(&body).unwrap());
+    let asked = format!("{path}{}", sorted_json(&body));
     if let Some(rec) = recorded() {
         return rec.get(&asked).cloned().ok_or_else(|| format!("not recorded: {asked}"));
     }
@@ -44,7 +57,7 @@ async fn call(path: &str, body: Value, ttl: Duration, day: &str) -> Result<Value
         }
     }
     let client = crate::live::client();
-    let request = if body.is_null() { client.get(format!("{BASE}{path}")) } else { client.post(format!("{BASE}{path}")).body(serde_json::to_string(&body).unwrap()) };
+    let request = if body.is_null() { client.get(format!("{BASE}{path}")) } else { client.post(format!("{BASE}{path}")).body(sorted_json(&body)) };
     let response = request
         .header("X-Requested-With", "XMLHttpRequest")
         .header("Content-Type", "application/json; charset=utf-8")
