@@ -41,7 +41,7 @@ impl Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs,post:submissions").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -50,7 +50,7 @@ impl Hub {
 
     /// hub.RateLimiter: a fixed hour per IP and kind ("timetable" 2000, "p2p" 240, "ask" 240 questions heard).
     fn allow(&self, kind: &str, ip: &str) -> bool {
-        let limit = match kind { "timetable" => LIMIT_PER_HOUR, "report" => 1200, "reporter" => 300, "bug" => 10, _ => 240 };
+        let limit = match kind { "timetable" => LIMIT_PER_HOUR, "report" => 1200, "reporter" => 300, "bug" => 10, "submission" => 20, _ => 240 };
         let ip = format!("{kind}|{ip}");
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs_f64();
         let mut hits = self.limiter.lock().unwrap();
@@ -331,7 +331,7 @@ pub fn timetable_query(t: &Timetable, route: &str, q: &HashMap<String, String>, 
 }
 
 /// The public API's writes Rust takes (named "post:<route>" in HUB_RS_ROUTES).
-const POSTS: [&str; 3] = ["community/reports", "community/crowd", "bugs"];
+const POSTS: [&str; 4] = ["community/reports", "community/crowd", "bugs", "submissions"];
 
 /// A public POST: the app key, the body (Python reads up to 20 MB, then each route its own limit), the route.
 async fn post(hub: &Arc<Hub>, peer: SocketAddr, route: &str, request: Request) -> Response {
@@ -341,6 +341,7 @@ async fn post(hub: &Arc<Hub>, peer: SocketAddr, route: &str, request: Request) -
     }
     let ip = client_ip(request.headers(), peer);
     let limit = if route == "bugs" { 90_000_000 } else { 20_000_000 };
+    let tt = hub.timetable.read().unwrap().clone();
     let Ok(raw) = axum::body::to_bytes(request.into_body(), limit).await else {
         return error(hub, 413, "Request too large");
     };
@@ -350,6 +351,7 @@ async fn post(hub: &Arc<Hub>, peer: SocketAddr, route: &str, request: Request) -
         match route.as_str() {
             "community/reports" => crate::writes::report(&raw, &mut allow, &ip).map(|(s, b)| (s, b, None)),
             "bugs" => crate::bugs::submit(&raw, &mut allow, &ip),
+            "submissions" => crate::writes::submission(tt.as_deref(), &raw, &mut allow, &ip).map(|(s, b)| (s, b, None)),
             _ => crate::writes::crowd(&raw, &mut allow, &ip).map(|(s, b)| (s, b, None)),
         }
     })

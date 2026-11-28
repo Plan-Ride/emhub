@@ -585,7 +585,7 @@ class Timetable:
 
     def way_keys(self):
         """Each trip's way key as the timetable has it (None for riders' submitted trips), worked out once."""
-        if len(getattr(self, "_way_keys", ())) != len(self.trips):
+        if not hasattr(self, "_way_keys") or len(self._way_keys) != len(self.trips):  # also an empty timetable (every feed failed)
             self._way_keys = [None if trip[0] == "extra" else f"{self.city[i][0]}-{self.city[i][1]}" if i in self.city
                               else self.way_key(self.base_trips.get(i, trip)) for i, trip in enumerate(self.trips)]
         return self._way_keys

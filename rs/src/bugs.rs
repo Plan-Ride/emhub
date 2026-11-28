@@ -289,3 +289,11 @@ pub async fn ask_for_mails(backend: &str, id: i64) {
         Err(e) => eprintln!("[emhub-rs] mails for bug {id}: {e}"),
     }
 }
+
+pub fn one_line_pub(v: Option<&Value>, limit: usize) -> String {
+    one_line(v, limit)
+}
+
+pub fn images_pub(v: Option<&Value>) -> Result<Vec<Vec<u8>>, String> {
+    images(v)
+}

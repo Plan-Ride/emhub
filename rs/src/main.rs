@@ -59,6 +59,16 @@ async fn main() {
                     eprintln!("writes are compared only on a copy: set HUB_TEST_DB");
                     std::process::exit(2);
                 }
+                "post:submissions" => {
+                    let raw = query.get("body").cloned().unwrap_or_default().into_bytes();
+                    let ip = query.get("ip").cloned().unwrap_or_default();
+                    let mut allow = |kind: &str, key: &str| {
+                        let n = limits.entry(format!("{kind}|{key}")).or_insert(0);
+                        *n += 1;
+                        *n <= 20
+                    };
+                    writes::submission(Some(&t), &raw, &mut allow, &ip)
+                }
                 "post:bugs" => {
                     let raw = query.get("body").cloned().unwrap_or_default().into_bytes();
                     let ip = query.get("ip").cloned().unwrap_or_default();
