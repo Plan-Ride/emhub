@@ -1,6 +1,6 @@
 //! POST bugs: a report or a suggestion from the apps (hub.py: submit_bug, clean_jpeg, bug_images, clean_video,
-//! bug_video, guess_lang, one_line). Saved into hub.db (the video beside it in bug-videos/); the mails are Python's
-//! still: it is asked through POST /internal/bug-mails until mail moves here.
+//! bug_video, guess_lang, one_line). Saved into hub.db (the video beside it in bug-videos/); the mails
+//! are made and sent by mail.rs.
 
 use crate::community::now;
 use base64::Engine;
@@ -274,24 +274,6 @@ pub fn submit(raw: &[u8], allow: &mut dyn FnMut(&str, &str) -> bool, ip: &str) -
     }
     crate::admin::publish("bugs");
     Ok((201, json!({"id": id, "code": format!("EM-{id:04}")}), Some(id)))
-}
-
-/// Python sends the new report's mails (hub.bug_created_mails), asked over loopback with HUB_INTERNAL_KEY.
-pub async fn ask_for_mails(backend: &str, id: i64) {
-    let key = std::env::var("HUB_INTERNAL_KEY").unwrap_or_default();
-    let result = crate::live::client()
-        .post(format!("http://{backend}/internal/bug-mails"))
-        .header("X-Internal-Key", key)
-        .header("Content-Type", "application/json")
-        .body(json!({"id": id}).to_string())
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await;
-    match result {
-        Ok(r) if r.status().as_u16() == 204 => {}
-        Ok(r) => eprintln!("[emhub-rs] mails for bug {id}: {}", r.status()),
-        Err(e) => eprintln!("[emhub-rs] mails for bug {id}: {e}"),
-    }
 }
 
 pub fn one_line_pub(v: Option<&Value>, limit: usize) -> String {

@@ -3760,6 +3760,8 @@ class Handler(BaseHTTPRequestHandler):
                 _settings.clear()
             _discovery.clear()
             timetable.changed()  # the fares in the snapshot
+        elif kind == "kick":  # 2.6.0: someone's access changed in Rust; the map's socket is still here
+            map_room.kick(int(data["user"]))
         elif kind == "map-edits":
             load_map_edits()
             t = timetable.current

@@ -41,7 +41,7 @@ impl Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares,post:admin").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,admin/templates,admin/templates/*,admin/releases/*,admin/site,admin/site/*,site,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares,post:admin").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -144,7 +144,8 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
                 return error(&hub, 413, "Request too large");
             };
             let backend = hub.backend_address().to_string();
-            return tokio::task::spawn_blocking(move || crate::admin_writes::save_request(&headers, &route, &raw, &backend))
+            let tt = hub.timetable.read().unwrap().clone();
+            return tokio::task::spawn_blocking(move || crate::admin_writes::save_request(&headers, &route, &raw, &backend, tt))
                 .await
                 .unwrap_or_else(|_| error(&hub, 500, "Server error"));
         }
@@ -156,6 +157,25 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
         return proxy::forward(&hub.backend, peer, request).await;
     }
     let path = path.as_str();
+    if request.method() == Method::GET && hub.routes.iter().any(|x| x == "site") {
+        match crate::pages::public_page(path) {
+            Some(Ok(("text/html", body))) => return html(&hub, body),
+            Some(Ok((kind, body))) => {
+                let mut r = Response::new(Body::from(body));
+                let h = r.headers_mut();
+                h.insert("content-type", HeaderValue::from_static(kind));
+                h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+                h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+                if hub.secure {
+                    h.insert("strict-transport-security", HeaderValue::from_static("max-age=31536000"));
+                }
+                h.insert("x-served-by", HeaderValue::from_static("emhub-rs"));
+                return r;
+            }
+            Some(Err(e)) => eprintln!("[emhub-rs] {path}: {e}"),
+            None => {}
+        }
+    }
     // "stops" for /api/v1/timetable/stops, "community/delay" for /api/v1/community/delay
     let route = path.strip_prefix("/api/v1/timetable/").or_else(|| path.strip_prefix("/api/v1/")).map(str::to_string);
     let tt = hub.timetable.read().unwrap().clone();
@@ -401,8 +421,7 @@ async fn post(hub: &Arc<Hub>, peer: SocketAddr, route: &str, request: Request) -
     match result {
         Ok(Ok((status, body, new_bug))) => {
             if let Some(id) = new_bug {
-                let backend = hub.backend_address().to_string();
-                tokio::spawn(async move { crate::bugs::ask_for_mails(&backend, id).await });
+                crate::mail::send_bug_mails(&serde_json::json!({"kind": "bug-created", "id": id}));
             }
             answer(hub, status, &body)
         }

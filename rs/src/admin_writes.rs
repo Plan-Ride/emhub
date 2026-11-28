@@ -23,6 +23,14 @@ fn origins() -> Vec<String> {
     out
 }
 
+pub fn clean_pub(v: Option<&Value>, limit: usize) -> String {
+    clean(v, limit)
+}
+
+pub fn clean_access_pub(role: &str, perms: &Map<String, Value>) -> Result<(String, String), String> {
+    clean_access(role, perms)
+}
+
 fn clean(v: Option<&Value>, limit: usize) -> String {
     match v {
         Some(v) if crate::model::truthy(Some(v)) => crate::model::text_of(v).trim().chars().take(limit).collect(),
@@ -87,7 +95,13 @@ fn exists(conn: &Connection, table: &str, id: i64) -> rusqlite::Result<bool> {
 }
 
 /// The saves of this module, as Python's handlers; None: not one of them (Python's).
-pub fn handle(conn: &Connection, user: &Map<String, Value>, route: &str, raw: &[u8], session: &str, follow: &mut Vec<Value>) -> Option<Answer> {
+pub fn handle(conn: &Connection, user: &Map<String, Value>, route: &str, raw: &[u8], session: &str, follow: &mut Vec<Value>, t: Option<&crate::model::Timetable>) -> Option<Answer> {
+    if let Some(a) = crate::pages::save(conn, user, route, raw, follow) {
+        return Some(a);
+    }
+    if let Some(a) = crate::edits::save(conn, user, route, raw, follow, t) {
+        return Some(a);
+    }
     let username = user.get("username").and_then(Value::as_str).unwrap_or("").to_string();
     if let Some((id, action)) = bug_route(route) {
         return Some(bug_action(conn, user, id, action, raw, follow));
@@ -215,7 +229,7 @@ pub fn handle(conn: &Connection, user: &Map<String, Value>, route: &str, raw: &[
 
 /// Whether a dashboard save is one of Rust's (so the request is answered here, not passed to Python).
 pub fn is_mine(route: &str) -> bool {
-    bug_route(route).is_some() || account_route(route).is_some() || route == "settings" || route == "fares" || crud_route(route, "notices").is_some() || crud_route(route, "replies").is_some() || route == "community/delete" || route == "community/block"
+    crate::pages::is_mine(route) || crate::edits::is_mine(route) || bug_route(route).is_some() || account_route(route).is_some() || route == "settings" || route == "fares" || crud_route(route, "notices").is_some() || crud_route(route, "replies").is_some() || route == "community/delete" || route == "community/block"
         || route.strip_prefix("releases/").and_then(|r| r.strip_suffix("/notes")).is_some_and(|v| {
             let p: Vec<&str> = v.split('.').collect();
             (2..=4).contains(&p.len()) && p.iter().all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
@@ -223,7 +237,8 @@ pub fn is_mine(route: &str) -> bool {
 }
 
 /// A dashboard save from start to end (hub.route's signed POST + admin_api): (status, body).
-pub fn save(user: Option<&Map<String, Value>>, route: &str, content_type: &str, origin: Option<&str>, raw: &[u8], session: &str, follow: &mut Vec<Value>) -> Answer {
+pub fn save(user: Option<&Map<String, Value>>, route: &str, content_type: &str, origin: Option<&str>, raw: &[u8], session: &str, follow: &mut Vec<Value>,
+            t: Option<&crate::model::Timetable>) -> Answer {
     let Some(user) = user else { return Ok((401, json!({"error": "Sign in first"}))) };
     if !content_type.contains("application/json") {
         return Ok((415, json!({"error": "JSON only"})));
@@ -240,7 +255,7 @@ pub fn save(user: Option<&Map<String, Value>>, route: &str, content_type: &str, 
         audit(&conn, &username, &format!("refused: {}", route.chars().take(200).collect::<String>())).map_err(|e| e.to_string())?;
         return Ok((403, json!({"error": "Your account can't do this"})));
     }
-    let (status, answer) = handle(&conn, user, route, raw, session, follow).ok_or("not a Rust save")??;
+    let (status, answer) = handle(&conn, user, route, raw, session, follow, t).ok_or("not a Rust save")??;
     if status < 400 {
         audit(&conn, &username, route).map_err(|e| e.to_string())?;
     }
@@ -248,7 +263,7 @@ pub fn save(user: Option<&Map<String, Value>>, route: &str, content_type: &str, 
 }
 
 /// For the server: the user from the cookie, then save().
-pub fn save_request(headers: &axum::http::HeaderMap, route: &str, raw: &[u8], backend: &str) -> axum::response::Response {
+pub fn save_request(headers: &axum::http::HeaderMap, route: &str, raw: &[u8], backend: &str, t: Option<std::sync::Arc<crate::model::Timetable>>) -> axum::response::Response {
     let user = match current_user(headers) {
         Ok(u) => u,
         Err(e) => {
@@ -260,11 +275,15 @@ pub fn save_request(headers: &axum::http::HeaderMap, route: &str, raw: &[u8], ba
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
     let session = crate::admin::session_hash(headers).unwrap_or_default();
     let mut follow = Vec::new();
-    let result = save(user.as_ref(), route, ctype, origin, raw, &session, &mut follow);
+    let result = save(user.as_ref(), route, ctype, origin, raw, &session, &mut follow, t.as_deref());
     for mut request in follow {
-        let backend = backend.to_string();
-        let path = request.as_object_mut().and_then(|r| r.remove("path")).and_then(|p| p.as_str().map(str::to_string)).unwrap_or_else(|| "/internal/mail".into());
-        tokio::runtime::Handle::current().spawn(async move { ask_python(&backend, &path, request).await });
+        match request.as_object_mut().and_then(|r| r.remove("path")).and_then(|p| p.as_str().map(str::to_string)) {
+            Some(path) => {
+                let backend = backend.to_string();
+                tokio::runtime::Handle::current().spawn(async move { ask_python(&backend, &path, request).await });
+            }
+            None => crate::mail::send_bug_mails(&request),
+        }
     }
     match result {
         Ok((status, body)) => crate::admin::json_answer(status, &body),

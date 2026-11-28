@@ -9,11 +9,14 @@ mod bugs;
 mod writes;
 mod api;
 mod community;
+mod edits;
 mod extras;
 mod fares;
 mod live;
+mod mail;
 mod model;
 mod p2p;
+mod pages;
 mod plan;
 mod planapi;
 mod proxy;
@@ -61,6 +64,12 @@ async fn main() {
             let query = api::parse_query(Some(q));
             let answer = match route {
                 "community/delay" => api::community_query(&t, &query),
+                "mail" => mail::answer(&query),
+                "page" => match pages::public_page(query.get("path").map(String::as_str).unwrap_or("")) {
+                    Some(Ok((kind, body))) => Ok((200, serde_json::json!([kind, body]))),
+                    Some(Err(e)) => Err(e),
+                    None => Ok((404, serde_json::json!({"error": "Not found"}))),
+                },
                 r if r.starts_with("admin/") || r.starts_with("post:admin/") => admin::answer(r, &query, Some(&t)),
                 "post:submissions" => {
                     let raw = query.get("body").cloned().unwrap_or_default().into_bytes();

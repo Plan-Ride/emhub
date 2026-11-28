@@ -164,7 +164,7 @@ pub fn view(conn: &Connection, route: &str, q: &HashMap<String, String>) -> Opti
         "labels" => labels_view(conn),
         "releases" => releases_view(conn),
         "bugs" => bugs_view(conn, q),
-        _ => return None,
+        _ => return crate::pages::view(conn, route).or_else(|| crate::edits::view(conn, route)),
     })
 }
 
@@ -422,7 +422,9 @@ fn json_response(status: u16, body: Vec<u8>) -> Response {
 pub async fn route(method: &axum::http::Method, route: &str, headers: &HeaderMap, query: &HashMap<String, String>, enabled: &[String],
                    tt: Option<std::sync::Arc<crate::model::Timetable>>) -> Option<Response> {
     let get = method == axum::http::Method::GET;
-    if !get || !enabled.iter().any(|r| r == &format!("admin/{}", crate::admin_views::pattern(route))) {
+    let name = format!("admin/{}", crate::admin_views::pattern(route));
+    // "admin/templates/*": everything under it
+    if !get || !enabled.iter().any(|r| r == &name || r.strip_suffix('*').is_some_and(|p| p.ends_with('/') && name.starts_with(p))) {
         return None;
     }
     let user = match current_user(headers) {
@@ -491,7 +493,7 @@ pub fn answer(route: &str, q: &HashMap<String, String>, t: Option<&crate::model:
             let mut follow = Vec::new();
             let session = q.get("session").cloned().unwrap_or_default();
             crate::admin_writes::save(signed_in.then_some(&user), &r["post:admin/".len()..], q.get("ctype").map(String::as_str).unwrap_or("application/json"),
-                                      q.get("origin").map(String::as_str), &raw, &session, &mut follow)
+                                      q.get("origin").map(String::as_str), &raw, &session, &mut follow, t)
                 .map_or_else(|m| Ok((400, json!({"answer": {"error": m}, "follow": []}))), |(s, b)| Ok((s, json!({"answer": b, "follow": follow}))))
         }
         r if r.starts_with("admin/view/") => {
