@@ -41,7 +41,7 @@ impl Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs,post:submissions").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -50,12 +50,22 @@ impl Hub {
 
     /// hub.RateLimiter: a fixed hour per IP and kind ("timetable" 2000, "p2p" 240, "ask" 240 questions heard).
     fn allow(&self, kind: &str, ip: &str) -> bool {
-        let limit = match kind { "timetable" => LIMIT_PER_HOUR, "report" => 1200, "reporter" => 300, "bug" => 10, "submission" => 20, _ => 240 };
+        let limit = match kind {
+            "timetable" => LIMIT_PER_HOUR,
+            "report" => 1200,
+            "reporter" => 300,
+            "bug" => 10,
+            "submission" => 20,
+            "share" | "eta" => 30,
+            "claim" => 12,
+            _ => 240,
+        };
+        let window = if kind == "claim" { 900.0 } else { 3600.0 };
         let ip = format!("{kind}|{ip}");
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs_f64();
         let mut hits = self.limiter.lock().unwrap();
         let (mut start, mut count) = hits.get(&ip).copied().unwrap_or((now, 0));
-        if now - start > 3600.0 {
+        if now - start > window {
             (start, count) = (now, 0);
         }
         if count >= limit {
@@ -140,6 +150,9 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
     let route = path.strip_prefix("/api/v1/timetable/").or_else(|| path.strip_prefix("/api/v1/")).map(str::to_string);
     let tt = hub.timetable.read().unwrap().clone();
     let route_name = route.clone().unwrap_or_default();
+    if hub.routes.iter().any(|x| x == "shares") && is_share_or_eta(path, request.method(), &route_name) {
+        return shares_and_eta(&hub, peer, path, &route_name, request).await;
+    }
     if request.method() == Method::POST && !path.starts_with("/api/v1/timetable/") && POSTS.contains(&route_name.as_str()) && hub.routes.iter().any(|x| x == &format!("post:{route_name}")) {
         return post(&hub, peer, &route_name, request).await;
     }
@@ -366,6 +379,74 @@ async fn post(hub: &Arc<Hub>, peer: SocketAddr, route: &str, request: Request) -
         }
         Ok(Err(message)) => error(hub, 400, &message),
         Err(_) => error(hub, 500, "Server error"),
+    }
+}
+
+fn html(hub: &Hub, body: String) -> Response {
+    let mut r = Response::new(Body::from(body));
+    let h = r.headers_mut();
+    h.insert("content-type", HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("referrer-policy", HeaderValue::from_static("same-origin"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("cache-control", HeaderValue::from_static("no-store"));
+    h.insert("content-security-policy", HeaderValue::from_static(CSP));
+    if hub.secure {
+        h.insert("strict-transport-security", HeaderValue::from_static("max-age=31536000"));
+    }
+    h.insert("x-served-by", HeaderValue::from_static("emhub-rs"));
+    r
+}
+
+pub const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
+font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+
+fn is_share_or_eta(path: &str, method: &Method, route: &str) -> bool {
+    let api = path.starts_with("/api/v1/") && !path.starts_with("/api/v1/timetable/");
+    (method == Method::GET && path.starts_with("/eta/"))
+        || (api && matches!(*method, Method::GET | Method::POST) && (route.starts_with("shares") || (route.starts_with("eta") && method == Method::POST)))
+}
+
+/// Shares (with their live socket), arrival links and the arrival page (is_share_or_eta said it is one).
+async fn shares_and_eta(hub: &Arc<Hub>, peer: SocketAddr, path: &str, route: &str, request: Request) -> Response {
+    shares_and_eta_inner(hub, peer, path, route, request).await
+}
+
+async fn shares_and_eta_inner(hub: &Arc<Hub>, peer: SocketAddr, path: &str, route: &str, request: Request) -> Response {
+    let method = request.method().clone();
+    if method == Method::GET && path.starts_with("/eta/") {
+        return html(hub, crate::shares::eta_page(&path["/eta/".len()..]));
+    }
+    if method == Method::GET && route == "shares/live" {
+        let query = parse_query(request.uri().query());
+        let upgrade = request.headers().get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_lowercase().contains("websocket"));
+        let found = crate::shares::socket_share(&query);
+        let (Some((id, owner)), true, true) = (found, upgrade, request.headers().contains_key("sec-websocket-key")) else {
+            return error(hub, 404, "No such share, or not a WebSocket request");
+        };
+        use axum::extract::FromRequestParts;
+        let (mut parts, _) = request.into_parts();
+        return match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+            Ok(ws) => ws.max_message_size(64_000).on_upgrade(move |socket| crate::shares::run_socket(socket, id, owner)),
+            Err(e) => axum::response::IntoResponse::into_response(e),
+        };
+    }
+    let given = request.headers().get("x-app-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if !hub.app_keys.iter().any(|k| same(&given, k)) {
+        return error(hub, 401, "Missing or wrong app key");
+    }
+    let ip = client_ip(request.headers(), peer);
+    let query = parse_query(request.uri().query());
+    let raw = axum::body::to_bytes(request.into_body(), 20_000_000).await.unwrap_or_default();
+    let mut allow = |kind: &str| hub.allow(kind, &ip);
+    let result = if route.starts_with("shares") {
+        crate::shares::share_api(method == Method::GET, route, &query, &raw, &mut allow)
+    } else {
+        crate::shares::eta_api(route, &raw, &mut allow)
+    };
+    match result {
+        Ok((status, body)) => answer(hub, status, &body),
+        Err(message) => error(hub, 400, &message),
     }
 }
 

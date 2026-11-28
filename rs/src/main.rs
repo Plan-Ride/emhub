@@ -17,6 +17,7 @@ mod planapi;
 mod proxy;
 mod query;
 mod sadzv;
+mod shares;
 mod text;
 
 use std::net::SocketAddr;
