@@ -22,6 +22,11 @@ const HISTORY_LATE_S: f64 = 120.0;
 
 pub static DB_PATH: OnceLock<String> = OnceLock::new();
 
+/// hub.db: HUB_TEST_DB (comparing on a copy: /etc/emhub.env's HUB_DB would win over a systemd-run -E) or HUB_DB.
+pub fn db_path() -> String {
+    std::env::var("HUB_TEST_DB").or_else(|_| std::env::var("HUB_DB")).unwrap_or_else(|_| "hub.db".into())
+}
+
 thread_local! {
     static CONN: RefCell<Option<Connection>> = const { RefCell::new(None) };
 }
@@ -30,7 +35,8 @@ fn with_db<T>(f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, S
     CONN.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
-            let conn = Connection::open(DB_PATH.get().map(String::as_str).unwrap_or("hub.db")).map_err(|e| e.to_string())?;
+            let path = DB_PATH.get().cloned().unwrap_or_else(db_path);
+            let conn = Connection::open(path).map_err(|e| e.to_string())?;
             conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| e.to_string())?;
             *slot = Some(conn);
         }
@@ -386,4 +392,9 @@ pub fn reported_since(since: i64) -> Result<HashSet<String>, String> {
         let rows = st.query_map(rusqlite::params![since], |r| r.get::<_, String>(0))?;
         rows.collect()
     })
+}
+
+/// A write to hub.db on this thread's connection (autocommit, as Python's db()).
+pub fn write(f: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> Result<(), String> {
+    with_db(f)
 }

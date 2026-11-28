@@ -74,7 +74,7 @@ fn similar_bugs(conn: &Connection, bug: &Map<String, Value>) -> Result<Vec<Value
 }
 
 pub fn video_of(bug_id: i64) -> Option<std::path::PathBuf> {
-    let db = std::env::var("HUB_DB").unwrap_or_else(|_| "hub.db".into());
+    let db = crate::community::db_path();
     let dir = std::path::Path::new(&db).with_file_name("bug-videos");
     ["mp4", "mov"].iter().map(|x| dir.join(format!("{bug_id}.{x}"))).find(|f| f.exists())
 }

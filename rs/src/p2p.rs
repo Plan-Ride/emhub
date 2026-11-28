@@ -25,7 +25,7 @@ pub fn key() -> Option<p256::ecdsa::SigningKey> {
     static KEY: OnceLock<Option<p256::ecdsa::SigningKey>> = OnceLock::new();
     KEY.get_or_init(|| {
         let path = std::env::var("HUB_P2P_KEY").unwrap_or_else(|_| {
-            let db = std::env::var("HUB_DB").unwrap_or_else(|_| "hub.db".into());
+            let db = crate::community::db_path();
             std::path::Path::new(&db).with_file_name("p2p-key").to_string_lossy().into_owned()
         });
         let hex = std::fs::read_to_string(path).ok()?;

@@ -33,7 +33,7 @@ const SETTINGS: [(&str, &str, &str); 7] = [
 const ROLE_MAP: (&str, &str, &str) = ("oidc_role_map", "HUB_OIDC_ROLE_MAP", "");
 
 fn open() -> Result<Connection, String> {
-    let path = std::env::var("HUB_DB").unwrap_or_else(|_| "hub.db".into());
+    let path = crate::community::db_path();
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| e.to_string())?;
     Ok(conn)

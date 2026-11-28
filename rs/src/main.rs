@@ -4,6 +4,7 @@
 
 mod admin;
 mod admin_views;
+mod writes;
 mod api;
 mod community;
 mod fares;
@@ -26,7 +27,7 @@ async fn main() {
     // emhub answer <snapshot> <queries>: each line "route<TAB>query string" answered as JSON, for comparing with Python
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 4 && args[1] == "answer" {
-        let _ = community::DB_PATH.set(std::env::var("HUB_DB").unwrap_or_else(|_| "hub.db".into()));
+        let _ = community::DB_PATH.set(crate::community::db_path());
         let t = Arc::new(model::Timetable::load(&args[2]).expect("snapshot"));
         // HUB_TEST_LIVE: a folder with the live sources' answers (sadzv.json, fleet.json, page.txt) as Python got them
         let gps = std::env::var("HUB_TEST_LIVE").ok().map(|dir| {
@@ -43,6 +44,7 @@ async fn main() {
             Ok(file) => Some(live::gps_from_json(&serde_json::from_str(&std::fs::read_to_string(file).expect("gps file")).expect("gps json"))),
             Err(_) => gps,
         };
+        let mut limits: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         for line in std::fs::read_to_string(&args[3]).expect("queries").lines() {
             let (route, q) = line.split_once('\t').unwrap_or((line, ""));
             // an optional third field: the moment to answer at
@@ -52,6 +54,20 @@ async fn main() {
             let answer = match route {
                 "community/delay" => api::community_query(&t, &query),
                 r if r.starts_with("admin/") => admin::answer(r, &query, Some(&t)),
+                r if r.starts_with("post:") && std::env::var("HUB_TEST_DB").is_err() => {
+                    eprintln!("writes are compared only on a copy: set HUB_TEST_DB");
+                    std::process::exit(2);
+                }
+                "post:community/reports" | "post:community/crowd" => {
+                    let raw = query.get("body").cloned().unwrap_or_default().into_bytes();
+                    let ip = query.get("ip").cloned().unwrap_or_default();
+                    let mut allow = |kind: &str, key: &str| {
+                        let n = limits.entry(format!("{kind}|{key}")).or_insert(0);
+                        *n += 1;
+                        *n <= if kind == "report" { 1200 } else { 300 }
+                    };
+                    if route == "post:community/reports" { writes::report(&raw, &mut allow, &ip) } else { writes::crowd(&raw, &mut allow, &ip) }
+                }
                 "p2p/pack" | "p2p/boards" | "p2p/key" | "notices" | "fares" => api::public_query(&t, route, &query, gps.as_ref()),
                 "plan" => planapi::plan_query(t.clone(), query).await,
                 "sadzv" => {
