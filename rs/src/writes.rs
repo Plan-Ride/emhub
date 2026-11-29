@@ -114,7 +114,14 @@ pub fn crowd(raw: &[u8], allow: &mut dyn FnMut(&str, &str) -> bool, ip: &str) ->
             Some(i) => i.into(),
             None => level.as_f64().unwrap_or(1.0).into(),
         };
-        c.execute("INSERT INTO crowd_reports(created_at, trip_key, level, reporter) VALUES (?1,?2,?3,?4)", rusqlite::params![now(), key, level, reporter])?;
+        // ageMs (apps from 2.19.0 vc 52): a tap kept without data is stored at its moment; sent twice, once
+        let age = data.get("ageMs").and_then(Value::as_i64).unwrap_or(0).clamp(0, 12 * 3_600_000).div_euclid(1000);
+        let at = now() - age;
+        let again = age > 0 && c.query_row("SELECT 1 FROM crowd_reports WHERE reporter=?1 AND trip_key=?2 AND ABS(created_at-?3)<=2",
+            rusqlite::params![reporter, key, at], |_| Ok(())).is_ok();
+        if !again {
+            c.execute("INSERT INTO crowd_reports(created_at, trip_key, level, reporter) VALUES (?1,?2,?3,?4)", rusqlite::params![at, key, level, reporter])?;
+        }
         Ok(())
     })?;
     Ok((201, json!({"crowd": crowd_now(&key)?})))
