@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 type Answer = Result<(u16, Value), String>;
 
 fn rebuild() -> Value {
+    crate::tt::request_rebuild();
     json!({"path": "/internal/reload", "kind": "map-edits", "rebuild": true})
 }
 

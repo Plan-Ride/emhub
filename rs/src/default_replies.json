@@ -1,0 +1,22 @@
+[
+ [
+  "Update the app",
+  "Ďakujeme za hlásenie. Prosím, aktualizujte si Plan&Ride na najnovšiu verziu v Google Play a dajte nám vedieť, či sa to stále deje.",
+  "Thanks for the report. Please update Plan&Ride to the latest version in Google Play and let us know if it still happens."
+ ],
+ [
+  "Allow alarms and reminders",
+  "Ďakujeme, našli sme príčinu. Android 14 a novší spúšťa pripomienky bez povolenia „Budíky a pripomienky“ až s hodinovým oneskorením. Povoľte ho v Nastavenia > Aplikácie > Plan&Ride > Budíky a pripomienky. Pomôže aj nastaviť batériu pre Plan&Ride na „Bez obmedzení“.",
+  "Thanks, we found the cause. Android 14 and newer can start reminders up to an hour late without the Alarms and reminders permission. Allow it in Settings > Apps > Plan&Ride > Alarms and reminders. Setting Plan&Ride's battery use to Unrestricted helps too."
+ ],
+ [
+  "Fixed in the next update",
+  "Ďakujeme, chybu sme opravili. Oprava príde v najbližšej aktualizácii; keď vyjde, dáme vám vedieť.",
+  "Thanks, we fixed it. The fix comes with the next update; we'll let you know when it's out."
+ ],
+ [
+  "Need more details",
+  "Ďakujeme za hlásenie. Aby sme to vedeli opraviť, napíšte nám prosím, kedy presne sa to stalo, na akej zastávke alebo linke, a ak môžete, pošlite snímku obrazovky.",
+  "Thanks for the report. To fix it, please tell us when exactly it happened, at which stop or on which line, and send a screenshot if you can."
+ ]
+]

@@ -4,7 +4,7 @@
 use crate::text::word_index;
 use chrono::{NaiveDate, TimeZone};
 use chrono_tz::Europe::Bratislava;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 pub const CITY_FEEDS: [&str; 7] = ["sad-zvolen-as-city", "dpmbb", "dpb", "mhd-pezinok", "mhd-malacky", "mhd-topolcany", "dpmp"];
 pub const CONTINUE_S: i64 = 30 * 60;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct Trip(
     pub String,      // 0 feed
     pub String,      // 1 trip id
@@ -39,39 +39,39 @@ impl Trip {
     }
 }
 
-#[derive(Deserialize)]
-struct Snapshot {
-    version: i64,
+#[derive(Deserialize, Serialize)]
+pub struct Snapshot {
+    pub version: i64,
     #[serde(default)]
-    built: f64,
-    generation: i64,
-    first_day: String,
-    station_ids: Vec<String>,
-    names: Vec<String>,
-    lat: Vec<Option<f64>>,
-    lon: Vec<Option<f64>>,
-    weight: Vec<i64>,
-    words: Vec<Vec<String>>,
-    groups: Vec<Vec<String>>,
-    deleted: Vec<u32>,
-    towns: Vec<(String, String, Vec<u32>)>,
-    trips: Vec<Trip>,
-    services: Vec<Vec<i64>>,
-    blocks: Vec<Vec<u32>>,
-    places: HashMap<String, Vec<Value>>,
-    zones: HashMap<String, Value>,
-    central: Vec<u32>,
-    children: HashMap<String, Vec<(u32, Value)>>,
-    parent_of: HashMap<String, (u32, Value)>,
-    segments: HashMap<String, Value>,
-    city: HashMap<String, (i64, Value, i64, String, Vec<String>)>,
-    city_platforms: HashMap<String, Vec<Value>>,
+    pub built: f64,
+    pub generation: i64,
+    pub first_day: String,
+    pub station_ids: Vec<String>,
+    pub names: Vec<String>,
+    pub lat: Vec<Option<f64>>,
+    pub lon: Vec<Option<f64>>,
+    pub weight: Vec<i64>,
+    pub words: Vec<Vec<String>>,
+    pub groups: Vec<Vec<String>>,
+    pub deleted: Vec<u32>,
+    pub towns: Vec<(String, String, Vec<u32>)>,
+    pub trips: Vec<Trip>,
+    pub services: Vec<Vec<i64>>,
+    pub blocks: Vec<Vec<u32>>,
+    pub places: HashMap<String, Vec<Value>>,
+    pub zones: HashMap<String, Value>,
+    pub central: Vec<u32>,
+    pub children: HashMap<String, Vec<(u32, Value)>>,
+    pub parent_of: HashMap<String, (u32, Value)>,
+    pub segments: HashMap<String, Value>,
+    pub city: HashMap<String, (i64, Value, i64, String, Vec<String>)>,
+    pub city_platforms: HashMap<String, Vec<Value>>,
     #[serde(default)]
-    foot: Vec<Vec<(u32, i64)>>,
+    pub foot: Vec<Vec<(u32, i64)>>,
     #[serde(default)]
-    fares: Value,
+    pub fares: Value,
     #[serde(default)]
-    fare_zones: Value,
+    pub fare_zones: Value,
 }
 
 /// Trips a bus runs one after another on a day: the pairs in the order Python's dict has them, and as a map.
@@ -131,6 +131,8 @@ pub struct Timetable {
     pub fares: Value,
     pub fare_zones: Value,
     pub days: crate::plan::Days,
+    /// what the map editor reads besides the timetable (built here: build.rs; empty for Python's snapshot)
+    pub map: Arc<crate::build::MapInfo>,
 }
 
 fn keyed<T>(map: HashMap<String, T>) -> HashMap<u32, T> {
@@ -141,6 +143,11 @@ impl Timetable {
     pub fn load(path: &str) -> Result<Timetable, String> {
         let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
         let snap: Snapshot = serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, file)).map_err(|e| format!("{path}: {e}"))?;
+        Timetable::from_snapshot(snap)
+    }
+
+    /// The timetable from a snapshot: Python's file, or the one the Rust build made (build.rs).
+    pub fn from_snapshot(snap: Snapshot) -> Result<Timetable, String> {
         if snap.version != 1 {
             return Err(format!("snapshot version {}", snap.version));
         }
@@ -207,6 +214,7 @@ impl Timetable {
             fares: snap.fares,
             fare_zones: snap.fare_zones,
             days: Default::default(),
+            map: Default::default(),
         })
     }
 
@@ -228,7 +236,7 @@ impl Timetable {
     }
 
     /// Trip b can carry on trip a's bus (timetable.goes_on).
-    fn goes_on(&self, a: u32, b: u32) -> bool {
+    pub fn goes_on(&self, a: u32, b: u32) -> bool {
         let (ta, tb) = (&self.trips[a as usize], &self.trips[b as usize]);
         let gap = tb.9[0] - ta.8[ta.8.len() - 1];
         let (sa, sb) = (ta.7[ta.7.len() - 1], tb.7[0]);

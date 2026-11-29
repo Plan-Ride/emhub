@@ -41,7 +41,7 @@ impl Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,admin/templates,admin/templates/*,admin/releases/*,admin/site,admin/site/*,site,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares,post:admin").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/timetable/status,admin/fares,admin/timetable/*,auth,admin/stats,mailbox,admin/fleet,admin/server,admin/demo,demo,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,admin/templates,admin/templates/*,map,admin/releases/*,admin/site,admin/site/*,site,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares,post:admin").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -58,6 +58,7 @@ impl Hub {
             "submission" => 20,
             "share" | "eta" => 30,
             "claim" => 12,
+            "survey" => 300,
             _ => 240,
         };
         let window = if kind == "claim" { 900.0 } else { 3600.0 };
@@ -128,6 +129,37 @@ fn error(hub: &Hub, status: u16, message: &str) -> Response {
 
 /// Every request: a Rust route when it is one and the timetable is loaded, else Python.
 pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request) -> Response {
+    let started = std::time::Instant::now();
+    let path = request.uri().path().to_string();
+    let version = request.headers().get("x-app-version").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let stream = request.headers().contains_key("upgrade")
+        || request.headers().get("accept").and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/event-stream"));
+    if request.method() == Method::OPTIONS {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::NO_CONTENT;
+        let h = r.headers_mut();
+        h.insert("content-type", HeaderValue::from_static("text/plain"));
+        h.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+        h.insert("access-control-allow-headers", HeaderValue::from_static("Content-Type, X-App-Key"));
+        h.insert("access-control-allow-methods", HeaderValue::from_static("GET, POST, OPTIONS"));
+        h.insert("access-control-max-age", HeaderValue::from_static("86400"));
+        h.insert("x-served-by", HeaderValue::from_static("emhub-rs"));
+        return r;
+    }
+    let head = request.method() == Method::HEAD;
+    let mut request = request;
+    if head && !path.starts_with("/api/v1/timetable/") {
+        *request.method_mut() = Method::GET;
+    }
+    let mut response = entry_inner(hub, peer, request).await;
+    if head {
+        *response.body_mut() = Body::empty();
+    }
+    crate::health::note(&path, response.status().as_u16(), started.elapsed().as_secs_f64() * 1000.0, &version, stream);
+    response
+}
+
+async fn entry_inner(hub: Arc<Hub>, peer: SocketAddr, request: Request) -> Response {
     let path = request.uri().path().to_string();
     if path == "/internal/publish" && request.method() == Method::POST {
         let headers = request.headers().clone();
@@ -138,9 +170,43 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
         return error(&hub, 404, "Not found"); // between the two servers only: never passed on from outside
     }
     if let Some(route) = path.strip_prefix("/admin/api/") {
+        let get = request.method() == Method::GET;
+        let editor = (route.starts_with("map/") && (get || request.method() == Method::POST))
+            || (get && (route == "links" || route == "links/candidates"))
+            || (request.method() == Method::POST && crate::map::is_link_save(route));
+        if get && route.starts_with("timetable/") && !["timetable/status", "timetable/searches"].contains(&route) && hub.routes.iter().any(|x| x == "admin/timetable/*") {
+            let user = match crate::admin::current_user(request.headers()) {
+                Ok(Some(u)) => u,
+                Ok(None) => return error(&hub, 401, "Sign in first"),
+                Err(e) => return error(&hub, 500, &e),
+            };
+            let query = parse_query(request.uri().query());
+            let ok = crate::admin::open().is_ok_and(|c| crate::admin::allowed(&c, &user, true, route, &query, &json!(null)));
+            if !ok {
+                return error(&hub, 403, "Your account can't do this");
+            }
+            let Some(tt) = hub.timetable.read().unwrap().clone() else { return error(&hub, 503, "Timetable is loading, try again in a minute") };
+            let gps = if route == "timetable/bus" { Some(crate::live::gps().await) } else { None };
+            let r = route["timetable/".len()..].to_string();
+            let done = tokio::task::spawn_blocking(move || timetable_query(&tt, &r, &query, gps.as_deref())).await;
+            return match done {
+                Ok(Ok((status, body))) => answer(&hub, status, &body),
+                Ok(Err(m)) => error(&hub, 400, &m),
+                Err(_) => error(&hub, 500, "Server error"),
+            };
+        }
+        if route.starts_with("mailbox/") && hub.routes.iter().any(|x| x == "mailbox") && matches!(*request.method(), Method::GET | Method::POST) {
+            return crate::mailbox::entry(route.to_string(), request).await;
+        }
+        if editor && hub.routes.iter().any(|x| x == "map") {
+            if get && route == "map/live" {
+                return crate::map::socket(request).await;
+            }
+            return crate::map::entry(hub.clone(), route.to_string(), request).await;
+        }
         if request.method() == Method::POST && hub.routes.iter().any(|x| x == "post:admin") && crate::admin_writes::is_mine(route) {
             let (route, headers) = (route.to_string(), request.headers().clone());
-            let Ok(raw) = axum::body::to_bytes(request.into_body(), 20_000_000).await else {
+            let Ok(raw) = axum::body::to_bytes(request.into_body(), 41_000_000).await else {
                 return error(&hub, 413, "Request too large");
             };
             let backend = hub.backend_address().to_string();
@@ -157,6 +223,81 @@ pub async fn entry(State(hub): State<Arc<Hub>>, ConnectInfo(peer): ConnectInfo<S
         return proxy::forward(&hub.backend, peer, request).await;
     }
     let path = path.as_str();
+    if hub.routes.iter().any(|x| x == "demo") {
+        let get = request.method() == Method::GET;
+        if get && path == "/api/v1/health" {
+            return answer(&hub, 200, &json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}));
+        }
+        if get && (path == "/api/v1/demo/apk" || path == "/api/v1/demo/live") {
+            let given = request.headers().get("x-app-key").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            if !hub.app_keys.iter().any(|k| same(&given, k)) {
+                return error(&hub, 401, "Missing or wrong app key");
+            }
+            if path == "/api/v1/demo/apk" {
+                return match crate::demo::apk() {
+                    Some(bytes) => {
+                        let mut r = Response::new(Body::from(bytes));
+                        r.headers_mut().insert("content-type", HeaderValue::from_static("application/vnd.android.package-archive"));
+                        r.headers_mut().insert("x-served-by", HeaderValue::from_static("emhub-rs"));
+                        r
+                    }
+                    None => error(&hub, 404, "No demo build uploaded"),
+                };
+            }
+            let query = parse_query(request.uri().query());
+            let device = crate::admin_writes::clean_pub(query.get("id").map(|x| json!(x)).as_ref(), 64);
+            let upgrade = request.headers().get("upgrade").and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_lowercase().contains("websocket"));
+            if device.is_empty() || !upgrade || !request.headers().contains_key("sec-websocket-key") {
+                return error(&hub, 400, "id and a WebSocket request are required");
+            }
+            use axum::extract::FromRequestParts;
+            let (mut parts, _) = request.into_parts();
+            return match axum::extract::ws::WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+                Ok(ws) => ws.max_message_size(64_000).on_upgrade(move |socket| crate::demo::run_socket(socket, device)),
+                Err(e) => axum::response::IntoResponse::into_response(e),
+            };
+        }
+        let post = request.method() == Method::POST;
+        if let Some((_, lang)) = crate::pages::site_route(path).filter(|p| p.0 == "openday" && (get || post) && hub.routes.iter().any(|x| x == "site")) {
+            let qr = parse_query(request.uri().query()).get("z").map(String::as_str) == Some("qr");
+            let allowed = !post || hub.allow("survey", &client_ip(request.headers(), peer));
+            let body = if post { Some(axum::body::to_bytes(request.into_body(), 10_000).await.unwrap_or_default()) } else { None };
+            let made = tokio::task::spawn_blocking(move || crate::demo::openday(lang, body.as_deref(), qr && !post, allowed)).await;
+            return match made {
+                Ok(Ok((200, "text/html", page, _))) => html(&hub, page),
+                Ok(Ok((303, _, _, Some(to)))) => {
+                    let mut r = Response::new(Body::empty());
+                    *r.status_mut() = StatusCode::SEE_OTHER;
+                    r.headers_mut().insert("location", HeaderValue::from_str(&to).unwrap_or(HeaderValue::from_static("/")));
+                    r
+                }
+                Ok(Ok((status, _, text, _))) => answer(&hub, status, &serde_json::from_str(&text).unwrap_or(json!({}))),
+                Ok(Err(e)) => error(&hub, 500, &e),
+                Err(_) => error(&hub, 500, "Server error"),
+            };
+        }
+    }
+    if hub.routes.iter().any(|x| x == "auth") && !path.starts_with("/api/") {
+        let method = request.method().clone();
+        let headers = request.headers().clone();
+        let query = parse_query(request.uri().query());
+        let ip = client_ip(&headers, peer);
+        let reads = method == Method::POST && (path == "/auth/login" || path == "/auth/invite");
+        let (request, body) = if reads {
+            (None, axum::body::to_bytes(request.into_body(), 10_000).await.unwrap_or_default())
+        } else {
+            (Some(request), Default::default())
+        };
+        if let Some(r) = crate::auth::entry(path, &method, &headers, &query, &ip, &body).await {
+            return r;
+        }
+        let Some(request) = request else { return error(&hub, 404, "Not found") };
+        return entry_pages(hub, peer, path, request).await;
+    }
+    entry_pages(hub, peer, path, request).await
+}
+
+async fn entry_pages(hub: Arc<Hub>, peer: SocketAddr, path: &str, request: Request) -> Response {
     if request.method() == Method::GET && hub.routes.iter().any(|x| x == "site") {
         match crate::pages::public_page(path) {
             Some(Ok(("text/html", body))) => return html(&hub, body),

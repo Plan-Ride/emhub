@@ -113,7 +113,7 @@ pub fn render_site(conn: &Connection, name: &str, lang: &str, content: Option<&s
     let web = full_setting(conn, "web_url");
     let web = if web.is_empty() { "https://app.par.karafa.net".to_string() } else { web };
     let content = match content { Some(c) => c.to_string(), None => site_source(conn, name, lang)? }.replace("%WEB_URL%", &crate::mail::esc(&web));
-    let year = chrono::DateTime::from_timestamp(crate::community::now(), 0).unwrap_or_default().with_timezone(&chrono::Local).format("%Y").to_string();
+    let year = chrono::DateTime::from_timestamp(crate::community::now(), 0).unwrap_or_default().with_timezone(&chrono_tz::Europe::Bratislava).format("%Y").to_string();
     let p = public();
     let mut v = Map::new();
     for (k, x) in [
@@ -343,7 +343,7 @@ pub fn save(conn: &Connection, user: &Map<String, Value>, route: &str, raw: &[u8
                 }
             }
             // the map's socket is Python's: it closes theirs, and the dashboard reconnects and is checked again
-            follow.push(json!({"path": "/internal/reload", "kind": "kick", "user": id}));
+            crate::map::kick(id);
             return Ok((200, json!({"ok": true})));
         }
         if route == "mail/test" {

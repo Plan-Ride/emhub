@@ -41,6 +41,18 @@ pub fn trusted(ip: IpAddr) -> bool {
 }
 
 pub async fn forward(backend: &Backend, peer: SocketAddr, mut request: Request) -> Response {
+    if backend.address == "off" {
+        // Python switched off: what Rust doesn't answer doesn't exist
+        let api = request.uri().path().starts_with("/api/");
+        let mut r = Response::new(Body::from(r#"{"error": "Not found"}"#));
+        *r.status_mut() = StatusCode::NOT_FOUND;
+        r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
+        if api {
+            r.headers_mut().insert("access-control-allow-origin", HeaderValue::from_static("*"));
+        }
+        return r;
+    }
+    eprintln!("[emhub-rs] to Python: {} {}", request.method(), request.uri().path());
     let path = request.uri().path_and_query().map(|p| p.as_str().to_owned()).unwrap_or_else(|| "/".into());
     *request.uri_mut() = match format!("http://{}{path}", backend.address).parse::<Uri>() {
         Ok(uri) => uri,

@@ -6,10 +6,19 @@ mod admin;
 mod admin_views;
 mod admin_writes;
 mod bugs;
+mod build;
 mod writes;
 mod api;
 mod community;
 mod edits;
+mod schema;
+mod auth;
+mod imap;
+mod mailbox;
+mod demo;
+mod fleet;
+mod health;
+mod downloads;
 mod extras;
 mod fares;
 mod live;
@@ -24,6 +33,8 @@ mod query;
 mod sadzv;
 mod shares;
 mod text;
+mod tt;
+mod map;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,6 +44,36 @@ use std::time::{Duration, SystemTime};
 async fn main() {
     // emhub answer <snapshot> <queries>: each line "route<TAB>query string" answered as JSON, for comparing with Python
     let args: Vec<String> = std::env::args().collect();
+    // emhub mapanswer <queries>: the map editor's requests one after another on the timetable built from HUB_TEST_DB
+    if args.len() == 3 && args[1] == "mapanswer" {
+        let _ = community::DB_PATH.set(crate::community::db_path());
+        if std::env::var("HUB_TEST_DB").is_err() {
+            eprintln!("map saves are compared only on a copy: set HUB_TEST_DB");
+            std::process::exit(2);
+        }
+        let holder = tt::init(Box::new(|_| {}));
+        holder.rebuild().expect("timetable");
+        for line in std::fs::read_to_string(&args[2]).expect("queries").lines() {
+            let (route, q) = line.split_once('\t').unwrap_or((line, ""));
+            let (q, at) = match q.split_once('\t') { Some((q, at)) => (q, at.parse().ok()), None => (q, None) };
+            community::set_now(at);
+            let out = match map::answer_line(route, &api::parse_query(Some(q))) {
+                Ok((status, body)) => serde_json::json!([status, body]),
+                Err(message) => serde_json::json!([400, {"error": message}]),
+            };
+            println!("{out}");
+        }
+        return;
+    }
+    // emhub build <out.json>: the timetable built here, written as Python's snapshot (for comparing)
+    if args.len() == 3 && args[1] == "build" {
+        let _ = community::DB_PATH.set(crate::community::db_path());
+        if let Err(e) = build::command(&args[2]) {
+            eprintln!("build failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() == 4 && args[1] == "answer" {
         let _ = community::DB_PATH.set(crate::community::db_path());
         let t = Arc::new(model::Timetable::load(&args[2]).expect("snapshot"));
@@ -65,6 +106,13 @@ async fn main() {
             let answer = match route {
                 "community/delay" => api::community_query(&t, &query),
                 "mail" => mail::answer(&query),
+                r if r.starts_with("mailbox/") => Ok(mailbox::test(r, &query)),
+                "openday" => {
+                    let body = query.contains_key("post").then(|| query.get("body").cloned().unwrap_or_default().into_bytes());
+                    demo::openday(query.get("lang").map(String::as_str).unwrap_or("sk"), body.as_deref(), query.contains_key("qr"), true)
+                        .map(|(s, kind, text, to)| (s, serde_json::json!([kind, text, to])))
+                }
+                "fleet" => Ok((200, fleet::snapshot(query.get("map").is_none()).await)),
                 "page" => match pages::public_page(query.get("path").map(String::as_str).unwrap_or("")) {
                     Some(Ok((kind, body))) => Ok((200, serde_json::json!([kind, body]))),
                     Some(Err(e)) => Err(e),
@@ -126,8 +174,17 @@ async fn main() {
     let backend = std::env::var("HUB_BACKEND").unwrap_or_else(|_| "127.0.0.1:8081".into());
     let hub = Arc::new(api::Hub::from_env(proxy::Backend::new(backend.clone())));
     let _ = community::DB_PATH.set(hub.db_path.clone());
-    if let Ok(path) = std::env::var("HUB_SNAPSHOT") {
-        tokio::spawn(watch_snapshot(hub.clone(), path));
+    if let Err(e) = schema::init() {
+        eprintln!("[emhub-rs] database not set up: {e}");
+    }
+    {
+        let h = hub.clone();
+        let holder = tt::init(Box::new(move |t| *h.timetable.write().unwrap() = Some(t)));
+        tokio::spawn(tt::run(holder));
+        tokio::spawn(downloads::refresher());
+        tokio::spawn(health::backup_worker());
+        tokio::spawn(mailbox::watch());
+        health::start();
     }
     let app = axum::Router::new().fallback(api::entry).with_state(hub.clone());
     let listener = tokio::net::TcpListener::bind(&listen).await.expect("listen address");
@@ -135,25 +192,3 @@ async fn main() {
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.expect("server");
 }
 
-/// Loads the snapshot whenever Python writes a new one (checked every 5 s); until the first, everything goes to Python.
-async fn watch_snapshot(hub: Arc<api::Hub>, path: String) {
-    let mut loaded: Option<SystemTime> = None;
-    loop {
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if modified.is_some() && modified != loaded {
-            let started = std::time::Instant::now();
-            let p = path.clone();
-            match tokio::task::spawn_blocking(move || model::Timetable::load(&p)).await {
-                Ok(Ok(t)) => {
-                    println!("[emhub-rs] timetable generation {} loaded: {} stations, {} trips in {:.1} s",
-                             t.generation, t.names.len(), t.trips.len(), started.elapsed().as_secs_f64());
-                    *hub.timetable.write().unwrap() = Some(Arc::new(t));
-                    loaded = modified;
-                }
-                Ok(Err(e)) => eprintln!("[emhub-rs] snapshot not loaded: {e}"),
-                Err(e) => eprintln!("[emhub-rs] snapshot loader: {e}"),
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
-}

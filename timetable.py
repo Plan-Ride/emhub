@@ -2474,10 +2474,12 @@ def update(folder, feeds, fetch=True):
     if not _update_lock.acquire(blocking=False):
         return False
     try:
+        if os.environ.get("HUB_RUST_TIMETABLE"):  # 2.8.0: the Rust server downloads and reads sadzv; here it is only loaded
+            fetch = False
         if fetch:
             log(f"checking {len(feeds)} feeds for updates")
             download(folder, feeds)
-        if _collect:
+        if _collect and not os.environ.get("HUB_RUST_TIMETABLE"):
             try:
                 if _collect(folder):
                     downloads[CITY_FEED] = {"at": int(time.time()), "result": "read"}

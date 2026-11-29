@@ -304,7 +304,7 @@ fn along(points: &[(f64, f64)], f: f64) -> (f64, f64) {
     points[points.len() - 1]
 }
 
-fn position_for(t: &Timetable, s: u32, line: &str, trip: &Trip, k: usize) -> (f64, f64) {
+pub fn position_for(t: &Timetable, s: u32, line: &str, trip: &Trip, k: usize) -> (f64, f64) {
     match platform_for(t, s, line, Some((trip, k))) {
         Some(p) => (p.0, p.1),
         None => (t.lat[s as usize].unwrap_or(f64::NAN), t.lon[s as usize].unwrap_or(f64::NAN)),

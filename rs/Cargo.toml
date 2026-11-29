@@ -1,6 +1,6 @@
 [package]
 name = "emhub"
-version = "2.0.0"
+version = "2.10.0"
 edition = "2021"
 description = "emHUB in Rust: the front server; routes not moved yet go to the Python emHUB behind it"
 
@@ -27,6 +27,14 @@ getrandom = "0.2"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "hostname"] }
 html-escape = "0.2"
 scrypt = { version = "0.11", default-features = false }
+indexmap = { version = "2", features = ["serde"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+csv = "1"
+mail-parser = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+sha1 = "0.10"
+fancy-regex = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [profile.release]

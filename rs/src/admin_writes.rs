@@ -17,10 +17,18 @@ pub fn audit(conn: &Connection, username: &str, action: &str) -> rusqlite::Resul
 }
 
 /// PUBLIC_URL and HUB_EXTRA_ORIGINS (hub.ORIGINS).
+pub fn origins_pub() -> Vec<String> {
+    origins()
+}
+
 fn origins() -> Vec<String> {
     let mut out = vec![std::env::var("HUB_PUBLIC_URL").unwrap_or_else(|_| "http://localhost:8080".into()).trim_end_matches('/').to_string()];
     out.extend(std::env::var("HUB_EXTRA_ORIGINS").unwrap_or_default().split(',').map(|o| o.trim().trim_end_matches('/').to_string()).filter(|o| !o.is_empty()));
     out
+}
+
+fn username_of(user: &Map<String, Value>) -> String {
+    user.get("username").and_then(Value::as_str).unwrap_or("").to_string()
 }
 
 pub fn clean_pub(v: Option<&Value>, limit: usize) -> String {
@@ -111,6 +119,28 @@ pub fn handle(conn: &Connection, user: &Map<String, Value>, route: &str, raw: &[
     }
     if route == "settings" {
         return Some(settings_save(conn, raw, follow));
+    }
+    if route == "demo" || route == "demo/apk" {
+        let data = match crate::writes::body(raw, if route == "demo" { 1_000_000 } else { 41_000_000 }) { Ok(d) => d, Err(e) => return Some(Err(e)) };
+        let who = username_of(user);
+        return Some(if route == "demo" { crate::demo::save(&who, &data) } else { crate::demo::upload(&who, &data) });
+    }
+    if route == "server/backup" {
+        return Some(crate::health::backup_db().map(|name| (200, json!({"ok": true, "name": name, "backups": crate::health::list_backups()}))));
+    }
+    if route == "settings/test-oidc" {
+        return Some(tokio::runtime::Handle::try_current().map_err(|e| e.to_string()).map(|h| h.block_on(crate::auth::test_oidc())));
+    }
+    if route == "timetable/update" {
+        crate::downloads::request_update();
+        return Some(Ok((202, json!({"ok": true}))));
+    }
+    if route == "timetable/feeds" {
+        let answer = crate::writes::body(raw, 1_000_000).and_then(|d| crate::downloads::save_feeds(conn, &username_of(user), &d));
+        if answer.as_ref().is_ok_and(|a| a.0 < 400) {
+            follow.push(json!({"path": "/internal/reload", "kind": "settings"}));
+        }
+        return Some(answer);
     }
     if route == "fares" {
         return Some(fares_save(conn, &username, raw, follow));
@@ -229,7 +259,7 @@ pub fn handle(conn: &Connection, user: &Map<String, Value>, route: &str, raw: &[
 
 /// Whether a dashboard save is one of Rust's (so the request is answered here, not passed to Python).
 pub fn is_mine(route: &str) -> bool {
-    crate::pages::is_mine(route) || crate::edits::is_mine(route) || bug_route(route).is_some() || account_route(route).is_some() || route == "settings" || route == "fares" || crud_route(route, "notices").is_some() || crud_route(route, "replies").is_some() || route == "community/delete" || route == "community/block"
+    crate::pages::is_mine(route) || route == "timetable/update" || route == "timetable/feeds" || route == "server/backup" || route == "settings/test-oidc" || route == "demo" || route == "demo/apk" || crate::edits::is_mine(route) || bug_route(route).is_some() || account_route(route).is_some() || route == "settings" || route == "fares" || crud_route(route, "notices").is_some() || crud_route(route, "replies").is_some() || route == "community/delete" || route == "community/block"
         || route.strip_prefix("releases/").and_then(|r| r.strip_suffix("/notes")).is_some_and(|v| {
             let p: Vec<&str> = v.split('.').collect();
             (2..=4).contains(&p.len()) && p.iter().all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
@@ -387,6 +417,10 @@ fn bug_action(conn: &Connection, user: &Map<String, Value>, id: i64, action: &st
     }
 }
 
+pub fn check_password_pub(password: &str, stored: &str) -> bool {
+    check_password(password, stored)
+}
+
 /// hub.check_password: scrypt (n 2^14, r 8, p 1, 64 bytes), "scrypt$<salt>$<digest>".
 fn check_password(password: &str, stored: &str) -> bool {
     let parts: Vec<&str> = stored.split('$').collect();
@@ -484,6 +518,9 @@ fn account_route(route: &str) -> Option<&str> {
 
 /// A keyed loopback request to Python (its mails, or what it keeps in memory read again).
 pub async fn ask_python(backend: &str, path: &str, body: Value) {
+    if backend == "off" {
+        return; // Python switched off: nobody to tell
+    }
     let key = std::env::var("HUB_INTERNAL_KEY").unwrap_or_default();
     let result = crate::live::client().post(format!("http://{backend}{path}")).header("X-Internal-Key", key).header("Content-Type", "application/json")
         .body(body.to_string()).timeout(std::time::Duration::from_secs(60)).send().await;
@@ -636,6 +673,7 @@ fn settings_save(conn: &Connection, raw: &[u8], follow: &mut Vec<Value>) -> Answ
     }
     save_settings(conn, &changes).map_err(|e| e.to_string())?;
     follow.push(json!({"path": "/internal/reload", "kind": "settings"}));
+    crate::auth::forget_discovery(); // the issuer may have changed
     let mut saved: Vec<String> = changes.into_iter().map(|c| c.0).collect();
     saved.sort();
     saved.dedup();
@@ -680,6 +718,27 @@ fn f_int(v: Option<&Value>) -> Result<i64, String> {
         Some(Value::String(s)) if s.is_empty() => Ok(0),
         Some(Value::String(s)) => s.trim().parse().map_err(|_| format!("invalid literal for int() with base 10: '{s}'")),
         Some(_) => Err("int() argument must be a string, a bytes-like object or a real number".into()),
+    }
+}
+
+/// GET fares (dashboard): the table, the categories and the price lists that end within a week (fares.due).
+pub fn fares_view(conn: &Connection) -> Value {
+    let mut table = fares_load(&crate::admin_views::full_setting(conn, "fares"));
+    let limit = (crate::model::local_date(crate::community::now()) + chrono::Duration::days(7)).format("%Y-%m-%d").to_string();
+    let due: Vec<Value> = table["tariffs"].as_array().into_iter().flatten()
+        .filter(|t| t.get("validTo").and_then(Value::as_str).is_some_and(|v| !v.is_empty() && v <= limit.as_str()))
+        .map(|t| json!({"name": t["name"], "validTo": t["validTo"]})).collect();
+    table["categories"] = json!(CATEGORIES);
+    table["due"] = json!(due);
+    table
+}
+
+/// fares.load: the saved table cleaned, or with none or a broken one the price lists.
+pub fn fares_load(saved: &str) -> Value {
+    let default = || serde_json::from_str(FARES_DEFAULT).unwrap();
+    match serde_json::from_str::<Value>(saved) {
+        Ok(Value::Object(m)) if !saved.is_empty() => fares_clean(&m).unwrap_or_else(|_| default()),
+        _ => default(),
     }
 }
 

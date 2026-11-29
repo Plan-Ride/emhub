@@ -164,6 +164,8 @@ pub fn view(conn: &Connection, route: &str, q: &HashMap<String, String>) -> Opti
         "labels" => labels_view(conn),
         "releases" => releases_view(conn),
         "bugs" => bugs_view(conn, q),
+        "demo" => crate::demo::view(),
+        "fares" => Ok(crate::admin_writes::fares_view(conn)),
         _ => return crate::pages::view(conn, route).or_else(|| crate::edits::view(conn, route)),
     })
 }
@@ -195,6 +197,11 @@ pub fn current_user(headers: &HeaderMap) -> Result<Option<Map<String, Value>>, S
         .optional()
         .map_err(|e| e.to_string())?;
     Ok(row)
+}
+
+/// The hub_session cookie's value.
+pub fn session_token(headers: &HeaderMap) -> Option<String> {
+    cookie(headers, "hub_session")
 }
 
 /// This sign-in's token hash (the sessions table's key), from the cookie.
@@ -439,7 +446,16 @@ pub async fn route(method: &axum::http::Method, route: &str, headers: &HeaderMap
     if !allowed(&conn, &user, get, route, query, &Value::Null) {
         return Some(plain(403, r#"{"error": "Your account can't do this"}"#));
     }
+    if route == "fleet" {
+        drop(conn);
+        let snap = crate::fleet::snapshot(!query.contains_key("map")).await;
+        return Some(json_response(200, serde_json::to_vec(&snap).unwrap()));
+    }
     match route {
+        "server" => Some(match crate::health::server_health(&conn) {
+            Ok(v) => json_response(200, serde_json::to_vec(&v).unwrap()),
+            Err(e) => json_answer(500, &serde_json::json!({"error": e})),
+        }),
         "events" => Some(events(headers.clone()).unwrap_or_else(|e| e)),
         "me" => Some(match me(&user) {
             Ok(v) => json_response(200, serde_json::to_vec(&v).unwrap()),

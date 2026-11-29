@@ -842,6 +842,8 @@ def build_changes(old, new):
 
 def record_build(t):
     """After each timetable build: each feed's trips today, what changed since the last build, an email when a feed broke."""
+    if os.environ.get("HUB_RUST_TIMETABLE"):
+        return  # 2.8.0: the Rust server records its builds
     day = datetime.now(timetable.ZONE).date().isoformat()
     alerts = []
     with db() as conn:
@@ -5833,8 +5835,10 @@ def main():
         print(f"password sign-in {'allowed again' if changed else 'unchanged: no such user'} for {sys.argv[2]}")
         return
     threading.Thread(target=mail_worker, daemon=True).start()
-    threading.Thread(target=backup_worker, daemon=True).start()
-    threading.Thread(target=mail_watch, daemon=True).start()
+    if not os.environ.get("HUB_RUST_JOBS"):  # 2.9.0: the Rust server makes the daily backup
+        threading.Thread(target=backup_worker, daemon=True).start()
+    if not os.environ.get("HUB_RUST_JOBS"):  # 2.10.0: the Rust server looks at the inbox
+        threading.Thread(target=mail_watch, daemon=True).start()
     if ENV("HUB_TIMETABLE", "on") != "off":
         load_map_edits()  # moved stops and road traces, kept through every timetable rebuild
         timetable.start(GTFS_DIR, gtfs_feeds, collect=sadzv.collect)

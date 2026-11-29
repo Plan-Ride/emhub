@@ -145,15 +145,9 @@ pub fn html_to_text(markup: &str) -> String {
 /// One mail now (hub.send_mail_now + smtp_send). Err: what went wrong, as the mail_status says it.
 pub async fn send_now(to: &str, subject: &str, html: &str, reply_to: &str) -> Result<(), String> {
     use lettre::message::{header::ContentType, MultiPart, SinglePart};
-    use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-    let settings: std::collections::HashMap<&str, String> = {
-        let conn = crate::admin::open()?;
-        ["smtp_host", "smtp_security", "smtp_port", "mail_from", "smtp_user", "smtp_pass"].into_iter().map(|k| (k, full_setting(&conn, k))).collect()
-    };
-    let s = |k: &str| settings[k].clone();
-    let (host, security) = (s("smtp_host"), s("smtp_security"));
-    let port: u16 = s("smtp_port").parse().unwrap_or(25);
-    let mut builder = Message::builder().from(s("mail_from").parse().map_err(|e| format!("{e}"))?).subject(subject)
+    use lettre::Message;
+    let from = crate::admin::open().map(|c| full_setting(&c, "mail_from"))?;
+    let mut builder = Message::builder().from(from.parse().map_err(|e| format!("{e}"))?).subject(subject)
         .message_id(Some(format!("<{}.{}@karafa.network>", crate::community::now(), crate::shares::token(9))));
     for addr in to.split(',').map(str::trim).filter(|a| !a.is_empty()) {
         builder = builder.to(addr.parse().map_err(|e| format!("{e}"))?);
@@ -166,6 +160,30 @@ pub async fn send_now(to: &str, subject: &str, html: &str, reply_to: &str) -> Re
             .singlepart(SinglePart::builder().header(ContentType::TEXT_PLAIN).body(html_to_text(html)))
             .singlepart(SinglePart::builder().header(ContentType::TEXT_HTML).body(html.to_string())))
         .map_err(|e| e.to_string())?;
+    smtp_send(message).await
+}
+
+/// A whole message out through the SMTP server in Settings (hub.smtp_send).
+pub async fn smtp_send(message: lettre::Message) -> Result<(), String> {
+    use lettre::AsyncTransport;
+    transport()?.send(message).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// A message already written (the Mail tab's) out the same way, to these recipients.
+pub async fn smtp_send_raw(envelope: lettre::address::Envelope, raw: Vec<u8>) -> Result<(), String> {
+    use lettre::AsyncTransport;
+    transport()?.send_raw(&envelope, &raw).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn transport() -> Result<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>, String> {
+    use lettre::{AsyncSmtpTransport, Tokio1Executor};
+    let settings: std::collections::HashMap<&str, String> = {
+        let conn = crate::admin::open()?;
+        ["smtp_host", "smtp_security", "smtp_port", "smtp_user", "smtp_pass"].into_iter().map(|k| (k, full_setting(&conn, k))).collect()
+    };
+    let s = |k: &str| settings[k].clone();
+    let (host, security) = (s("smtp_host"), s("smtp_security"));
+    let port: u16 = s("smtp_port").parse().unwrap_or(25);
     let mut transport = match security.as_str() {
         "ssl" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host).map_err(|e| e.to_string())?,
         "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host).map_err(|e| e.to_string())?,
@@ -177,10 +195,17 @@ pub async fn send_now(to: &str, subject: &str, html: &str, reply_to: &str) -> Re
     if !user.is_empty() {
         transport = transport.credentials(lettre::transport::smtp::authentication::Credentials::new(user, s("smtp_pass")));
     }
-    transport.build().send(message).await.map(|_| ()).map_err(|e| e.to_string())
+    Ok(transport.build())
 }
 
 type Queued = (String, String, String, Option<i64>, String);
+
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Mails waiting to be sent.
+pub fn queued() -> usize {
+    WAITING.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 fn queue() -> &'static tokio::sync::mpsc::UnboundedSender<Queued> {
     static Q: OnceLock<tokio::sync::mpsc::UnboundedSender<Queued>> = OnceLock::new();
@@ -188,7 +213,9 @@ fn queue() -> &'static tokio::sync::mpsc::UnboundedSender<Queued> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Queued>();
         tokio::spawn(async move {
             while let Some((to, subject, html, message_id, reply_to)) = rx.recv().await {
-                let status = match send_now(&to, &subject, &html, &reply_to).await {
+                let sent = send_now(&to, &subject, &html, &reply_to).await;
+                WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                let status = match sent {
                     Ok(()) => "sent".to_string(),
                     Err(e) => {
                         eprintln!("[emhub-rs] mail to {to} failed: {e}");
@@ -207,6 +234,7 @@ fn queue() -> &'static tokio::sync::mpsc::UnboundedSender<Queued> {
 /// Sends in the background; the result lands in bug_messages.mail_status when message_id is given (hub.queue_mail).
 pub fn queue_mail(to: &str, subject: &str, html: &str, message_id: Option<i64>, reply_to: &str) {
     if !to.is_empty() {
+        WAITING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _ = queue().send((to.into(), subject.into(), html.into(), message_id, reply_to.into()));
     }
 }

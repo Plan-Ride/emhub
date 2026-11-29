@@ -323,6 +323,7 @@ pub fn view(conn: &Connection, user: &Map<String, Value>, route: &str, q: &HashM
                 Answer::Json(200, rider_stats(conn, days)?)
             }
             "admins" => Answer::Json(200, admins(conn, user)?),
+            "stats" => Answer::Json(200, crate::mailbox::stats(conn, user)?),
             "settings" => Answer::Json(200, settings(conn)),
             _ => return Err(String::new()),
         })
@@ -437,6 +438,7 @@ pub fn view_with_timetable(conn: &Connection, t: Option<&crate::model::Timetable
                 Answer::Json(200, search_stats(conn, t, days.clamp(1, 90))?)
             }
             "feeds/health" => Answer::Json(200, feeds_health(conn)?),
+            "timetable/status" => Answer::Json(200, crate::downloads::status(conn, t)),
             "lines" => Answer::Json(200, lines_view(conn, t)?),
             "submissions" => Answer::Json(200, submissions(conn, t)?),
             _ if parts.len() == 4 && parts[0] == "submissions" && parts[2] == "images" => {
