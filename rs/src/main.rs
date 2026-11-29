@@ -44,6 +44,10 @@ use std::time::{Duration, SystemTime};
 async fn main() {
     // emhub answer <snapshot> <queries>: each line "route<TAB>query string" answered as JSON, for comparing with Python
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     // emhub mapanswer <queries>: the map editor's requests one after another on the timetable built from HUB_TEST_DB
     if args.len() == 3 && args[1] == "mapanswer" {
         let _ = community::DB_PATH.set(crate::community::db_path());
@@ -220,14 +224,34 @@ async fn main() {
         let h = hub.clone();
         let holder = tt::init(Box::new(move |t| *h.timetable.write().unwrap() = Some(t)));
         tokio::spawn(tt::run(holder));
-        tokio::spawn(downloads::refresher());
-        tokio::spawn(health::backup_worker());
-        tokio::spawn(mailbox::watch());
         health::start();
     }
+    // Handover without a gap (deploy.sh): this process takes requests only once its timetable is built (at most 2 min),
+    // on a port it shares with the one it replaces (SO_REUSEPORT); that one, stopped, finishes what it has.
+    let started = std::time::Instant::now();
+    while hub.timetable.read().unwrap().is_none() && started.elapsed() < Duration::from_secs(120) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::spawn(downloads::refresher());
+    tokio::spawn(health::backup_worker());
+    tokio::spawn(mailbox::watch());
     let app = axum::Router::new().fallback(api::entry).with_state(hub.clone());
-    let listener = tokio::net::TcpListener::bind(&listen).await.expect("listen address");
+    let addr: SocketAddr = listen.parse().expect("listen address");
+    let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4() } else { tokio::net::TcpSocket::new_v6() }.expect("socket");
+    socket.set_reuseaddr(true).expect("reuseaddr");
+    socket.set_reuseport(true).expect("reuseport");
+    socket.bind(addr).expect("listen address");
+    let listener = socket.listen(1024).expect("listen");
     println!("[emhub-rs] {} on {listen}, routes {:?}, the rest to {backend}", env!("CARGO_PKG_VERSION"), hub.routes);
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.expect("server");
+    let stop = async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+        term.recv().await;
+        println!("[emhub-rs] stopping: no new connections, 30 s for the open ones (live sockets reconnect to the next)");
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            std::process::exit(0);
+        });
+    };
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stop).await.expect("server");
 }
 

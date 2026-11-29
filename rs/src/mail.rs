@@ -175,8 +175,16 @@ pub async fn smtp_send_raw(envelope: lettre::address::Envelope, raw: Vec<u8>) ->
     transport()?.send_raw(&envelope, &raw).await.map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// HUB_STAGING=1: the staging copy (its database a copy of production's), which never sends mail or reads the mailbox.
+pub fn staging() -> bool {
+    std::env::var("HUB_STAGING").is_ok_and(|v| v == "1")
+}
+
 fn transport() -> Result<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>, String> {
     use lettre::{AsyncSmtpTransport, Tokio1Executor};
+    if staging() {
+        return Err("staging: mail is off".into());
+    }
     let settings: std::collections::HashMap<&str, String> = {
         let conn = crate::admin::open()?;
         ["smtp_host", "smtp_security", "smtp_port", "smtp_user", "smtp_pass"].into_iter().map(|k| (k, full_setting(&conn, k))).collect()

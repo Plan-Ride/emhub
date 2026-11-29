@@ -336,6 +336,9 @@ fn inbox_status(c: &mut Imap) {
 
 /// A look at the inbox every 20 s (mail_watch).
 pub async fn watch() {
+    if crate::mail::staging() {
+        return;
+    }
     let mut last_error: Option<String> = None;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
