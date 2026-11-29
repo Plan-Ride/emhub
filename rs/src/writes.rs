@@ -58,7 +58,11 @@ pub fn report(raw: &[u8], allow: &mut dyn FnMut(&str, &str) -> bool, ip: &str) -
     }
     let scheduled_ms = int_of(data.get("scheduledMs"))?;
     let kind_given = data.get("kind").and_then(Value::as_str);
-    let mut delay = now() - scheduled_ms.div_euclid(1000);
+    // ageMs (apps from 2.19.0 vc 52): how long ago the phone saw it, by its own stopwatch. A report kept without data
+    // and sent later is measured at its moment, not on arrival (R 842: +17 min out of +5); up to 12 h back.
+    let age = data.get("ageMs").and_then(Value::as_i64).unwrap_or(0).clamp(0, 12 * 3_600_000).div_euclid(1000);
+    let observed = now() - age;
+    let mut delay = observed - scheduled_ms.div_euclid(1000);
     if kind_given == Some("arrival") {
         delay = delay.max(0);
     }
@@ -69,11 +73,14 @@ pub fn report(raw: &[u8], allow: &mut dyn FnMut(&str, &str) -> bool, ip: &str) -
     let stop_index = int_of(data.get("stopIndex"))?;
     crate::community::write(|c| {
         let blocked = c.query_row("SELECT 1 FROM blocked_reporters WHERE reporter=?1", [&reporter], |_| Ok(())).is_ok();
-        if !blocked {
+        // a kept report sent again (its answer lost on the way) is the same one
+        let again = age > 0 && c.query_row("SELECT 1 FROM community_reports WHERE reporter=?1 AND trip_key=?2 AND stop_index=?3 AND scheduled_ms=?4 AND kind=?5 AND ABS(created_at-?6)<=2",
+            rusqlite::params![reporter, trip_key, int_of(data.get("stopIndex")).unwrap_or(-1), scheduled_ms, kind, observed], |_| Ok(())).is_ok();
+        if !blocked && !again {
             c.execute(
                 "INSERT INTO community_reports(created_at, trip_key, line, stop_index, stop_name, scheduled_ms, delay_s, reporter, platform, kind)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                rusqlite::params![now(), trip_key, clean(data.get("line"), 40), stop_index, clean(data.get("stopName"), 120), scheduled_ms,
+                rusqlite::params![observed, trip_key, clean(data.get("line"), 40), stop_index, clean(data.get("stopName"), 120), scheduled_ms,
                                   delay, reporter, clean(data.get("platform"), 20), kind],
             )?;
         }
