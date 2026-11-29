@@ -305,28 +305,31 @@ pub fn view() -> Result<Value, String> {
     let day = today();
     let empty = Map::new();
     let today_visits = s["visits"].get(&day).and_then(Value::as_object).cloned().unwrap_or_default();
-    let p = phones().lock().unwrap();
+    // copied out: demo_for reads facts(), which takes this lock too (holding it here hung the server, 2026-11-29)
+    let (phone_list, visits, online): (Vec<Map<String, Value>>, HashMap<String, i64>, std::collections::HashSet<String>) = {
+        let p = phones().lock().unwrap();
+        (p.devices.values().cloned().collect(), p.visits.clone(), p.sockets.keys().cloned().collect())
+    };
     let mut devices: Vec<Value> = Vec::new();
-    for d in p.devices.values() {
+    for d in &phone_list {
         let id = crate::model::text_of(&d["id"]);
         let shown = demo_for(&s, &id);
         let own = s["devices"].get(&id).and_then(Value::as_object).unwrap_or(&empty);
         let v = today_visits.get(&id).cloned().unwrap_or(json!([0, 0]));
         let mut seconds = v[1].as_i64().unwrap_or(0);
-        if let Some(st) = p.visits.get(&id) {
+        if let Some(st) = visits.get(&id) {
             seconds += now() - st;
         }
         let mut row = d.clone();
         for (k, x) in [("mode", shown["mode"].clone()), ("hold", shown["hold"].clone()), ("name", shown["name"].clone()), ("group", shown["group"].clone()),
                        ("own", own.get("mode").cloned().unwrap_or(json!(""))), ("message", own.get("message").and_then(|m| m.get("text")).cloned().unwrap_or(json!(""))),
                        ("offsetMs", shown["offsetMs"].clone()), ("kiosk", shown["kiosk"].clone()), ("locked", shown["locked"].clone()),
-                       ("current", json!(!truthy(s.get("apk")) || d.get("apkSha") == s["apk"].get("sha256"))), ("online", json!(p.sockets.contains_key(&id))),
+                       ("current", json!(!truthy(s.get("apk")) || d.get("apkSha") == s["apk"].get("sha256"))), ("online", json!(online.contains(&id))),
                        ("visits", v[0].clone()), ("visitSeconds", json!(seconds))] {
             row.insert(k.into(), x);
         }
         devices.push(Value::Object(row));
     }
-    drop(p);
     let text = |v: &Value, k: &str| crate::model::text_of(v.get(k).unwrap_or(&Value::Null));
     devices.sort_by(|a, b| {
         let key = |x: &Value| (text(x, "group"), { let n = text(x, "name"); if n.is_empty() { text(x, "model") } else { n } }, text(x, "id"));
