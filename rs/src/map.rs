@@ -149,13 +149,13 @@ fn trip_index(t: &Timetable, trip_id: &str) -> Result<Option<u32>, String> {
 
 /// The way a trip belongs to, whose stops the editor can set (Timetable.route_key).
 fn route_key(t: &Timetable, trip_id: &str) -> Result<Option<String>, String> {
-    Ok(trip_index(t, trip_id)?.and_then(|i| t.map.route_keys.get(i as usize).cloned().flatten()))
+    Ok(trip_index(t, trip_id)?.and_then(|i| t.map().route_keys.get(i as usize).cloned().flatten()))
 }
 
 /// (line, headsign, operator) of the trip as the timetable has it (own_trip).
 fn own_trip(t: &Timetable, trip_id: &str) -> Option<(String, String, String)> {
     let i = trip_index(t, trip_id).ok()??;
-    Some(t.map.own.get(&i).cloned().unwrap_or_else(|| { let x = &t.trips[i as usize]; (x.2.clone(), x.3.clone(), x.4.clone()) }))
+    Some(t.map().own.get(&i).cloned().unwrap_or_else(|| { let x = &t.trips[i as usize]; (x.2.clone(), x.3.clone(), x.4.clone()) }))
 }
 
 fn trip_id_ok(id: &str) -> bool {
@@ -293,8 +293,8 @@ fn station_detail(t: &Timetable, s: u32) -> Value {
         v
     }).collect();
     for (k, v) in [("places", json!(t.places.get(&s).cloned().unwrap_or_default())), ("zone", t.zones.get(&s).cloned().unwrap_or(Value::Null)),
-                   ("central", json!(t.central.contains(&s))), ("serving", serving(t, s)), ("moved", json!(t.map.moved.contains(&t.station_ids[s as usize]))),
-                   ("deleted", json!(t.deleted.contains(&s))), ("timetableName", t.map.orig_names.get(&s).map_or(Value::Null, |n| json!(n))),
+                   ("central", json!(t.central.contains(&s))), ("serving", serving(t, s)), ("moved", json!(t.map().moved.contains(&t.station_ids[s as usize]))),
+                   ("deleted", json!(t.deleted.contains(&s))), ("timetableName", t.map().orig_names.get(&s).map_or(Value::Null, |n| json!(n))),
                    ("parent", parent.unwrap_or(Value::Null)), ("children", json!(children))] {
         out[k] = v;
     }
@@ -311,7 +311,7 @@ fn stations_in(t: &Timetable, bx: (f64, f64, f64, f64)) -> Vec<Value> {
         }
         let mut row = t.station_json(s);
         row["weight"] = json!(t.weight[s as usize]);
-        row["moved"] = json!(t.map.moved.contains(&t.station_ids[s as usize]));
+        row["moved"] = json!(t.map().moved.contains(&t.station_ids[s as usize]));
         if let Some(p) = t.places.get(&s) {
             row["places"] = json!(p);
         }
@@ -378,7 +378,7 @@ fn line_routes(t: &Timetable, line: &str) -> Vec<Value> {
         let trip = &t.trips[indexes[0]];
         let (a, b) = (t.names[stops[0] as usize].clone(), t.names[stops[stops.len() - 1] as usize].clone());
         json!({"tripId": format!("{}:{}:{}", trip.0, trip.1, next_day(t, trip, today)), "line": trip.2,
-               "headsign": if trip.3.is_empty() { b.clone() } else { trip.3.clone() }, "hidden": t.map.never >= 0 && trip.6 == t.map.never,
+               "headsign": if trip.3.is_empty() { b.clone() } else { trip.3.clone() }, "hidden": t.map().never >= 0 && trip.6 == t.map().never,
                "from": a, "to": b, "stops": stops.len(), "trips": indexes.len(), "operator": trip.4})
     }).collect();
     out.sort_by(|x, y| (-x["trips"].as_i64().unwrap(), x["from"].as_str(), x["to"].as_str()).cmp(&(-y["trips"].as_i64().unwrap(), y["from"].as_str(), y["to"].as_str())));
@@ -394,7 +394,8 @@ fn positions_of(t: &Timetable, s: u32) -> Vec<(f64, f64)> {
 }
 
 fn traced(t: &Timetable, key: &str) -> Option<Vec<(f64, f64)>> {
-    let p = t.segments.get(key)?.as_array().filter(|p| !p.is_empty())?;
+    let traces = t.traces();
+    let p = traces.segments.get(key)?.as_array().filter(|p| !p.is_empty())?;
     Some(p.iter().map(|q| (q[0].as_f64().unwrap_or(f64::NAN), q[1].as_f64().unwrap_or(f64::NAN))).collect())
 }
 
@@ -415,11 +416,11 @@ fn trip_shape(t: &Timetable, trip_id: &str) -> Result<Option<Value>, String> {
     trip["routeKey"] = json!(key);
     if let Some(own) = own_trip(t, trip_id) {
         trip["timetable"] = json!({"line": own.0, "headsign": own.1, "operator": own.2});
-        let edit = |k: &str| t.map.ways.get(k).filter(|w| !w.is_empty()).map_or(json!({}), |w| Value::Object(w.clone()));
+        let edit = |k: &str| t.map().ways.get(k).filter(|w| !w.is_empty()).map_or(json!({}), |w| Value::Object(w.clone()));
         trip["wayEdit"] = key.as_deref().map_or(json!({}), edit);
         trip["lineEdit"] = edit(&format!("l:{}|{}", own.2, own.0));
     }
-    trip["ownStops"] = json!(key.as_ref().is_some_and(|k| t.map.routes.contains(k)));
+    trip["ownStops"] = json!(key.as_ref().is_some_and(|k| t.map().routes.contains(k)));
     let (feed, rest) = trip_id.split_once(':').unwrap();
     let (tid, day) = rest.rsplit_once(':').unwrap();
     let index = t.trip_index[&(feed.to_string(), tid.to_string())];
@@ -442,7 +443,7 @@ fn trip_shape(t: &Timetable, trip_id: &str) -> Result<Option<Value>, String> {
             };
             let key = format!("{}>{}", t.station_ids[a as usize], t.station_ids[b as usize]);
             segments.push(json!({"from": t.station_ids[a as usize], "to": t.station_ids[b as usize], "points": points,
-                                 "traced": fits_trace(t, a, b, tr, k), "via": t.map.vias.get(&key).cloned().unwrap_or(json!([]))}));
+                                 "traced": fits_trace(t, a, b, tr, k), "via": t.traces().vias.get(&key).cloned().unwrap_or(json!([]))}));
         }
     }
     trip["segments"] = json!(segments);
@@ -452,14 +453,16 @@ fn trip_shape(t: &Timetable, trip_id: &str) -> Result<Option<Value>, String> {
 fn todo(t: &Timetable) -> Value {
     static CACHE: OnceLock<Mutex<Option<(i64, Instant, Value)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    let key = t.map.built as i64;
+    let key = t.map().built as i64;
     if let Some((k, at, v)) = cache.lock().unwrap().as_ref() {
         if *k == key && at.elapsed().as_secs() < 600 {
             return v.clone();
         }
     }
     let today = today(t);
-    let is_traced = |k: &str| t.map.db_segments.contains_key(k) || t.map.rail.contains(k);
+    let m = t.map();
+    let tr = t.traces();
+    let is_traced = |k: &str| tr.db.contains_key(k) || m.rail.contains(k);
     let mut uses: IndexMap<(u32, u32), i64> = IndexMap::new();
     let mut first_trip: HashMap<(i64, u32, u32), usize> = HashMap::new(); // (0 stop | 1 pair, a, b)
     let mut unplaced: IndexMap<u32, i64> = IndexMap::new();
@@ -491,7 +494,7 @@ fn todo(t: &Timetable) -> Value {
     straight.sort_by(|a, b| b.cmp(a));
     straight.truncate(150);
     let mut detours: Vec<(f64, u32, u32, i64, i64)> = Vec::new();
-    for (seg, points) in &t.map.db_segments {
+    for (seg, points) in &t.traces().db {
         let Some(points) = points.as_array().filter(|p| p.len() >= 2) else { continue };
         let Some((a, b)) = seg.split_once('>') else { continue };
         let (Some(&a), Some(&b)) = (t.by_id.get(a), t.by_id.get(b)) else { continue };
@@ -770,7 +773,7 @@ pub fn post(t: &Timetable, user: &Map<String, Value>, route: &str, data: &Map<St
         let sid = t.station_ids[s as usize].clone();
         let row: Option<String> = conn.query_row("SELECT data FROM map_stations WHERE station_id=?1", [&sid], |r| r.get(0)).optional().map_err(e)?;
         let mut current: Map<String, Value> = row.and_then(|d| serde_json::from_str::<Value>(&d).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default();
-        let own_name = t.map.orig_names.get(&s).cloned().unwrap_or_else(|| t.names[s as usize].clone());
+        let own_name = t.map().orig_names.get(&s).cloned().unwrap_or_else(|| t.names[s as usize].clone());
         if data.contains_key("rename") {
             let name = one_line(data.get("rename"), 80);
             current.insert("rename".into(), json!(if name == own_name { String::new() } else { name }));
@@ -863,7 +866,7 @@ pub fn post(t: &Timetable, user: &Map<String, Value>, route: &str, data: &Map<St
                           ON CONFLICT(segment) DO UPDATE SET points=excluded.points, source=excluded.source, updated_by=excluded.updated_by, updated_at=excluded.updated_at",
                          rusqlite::params![seg_key, crate::writes::py_dumps(&json!(points)), "manual", username, now()]).map_err(e)?;
         }
-        edit(&|_| {})?;
+        holder.edit_traces(std::slice::from_ref(&seg_key))?;
         return Ok(((200, json!({"ok": true})), Some(json!({"segment": seg_key})), vec![tell_python(&[], false)]));
     }
     if route == "via" {
@@ -889,7 +892,7 @@ pub fn post(t: &Timetable, user: &Map<String, Value>, route: &str, data: &Map<St
                           ON CONFLICT(segment) DO UPDATE SET points=excluded.points, updated_by=excluded.updated_by, updated_at=excluded.updated_at",
                          rusqlite::params![seg_key, crate::writes::py_dumps(&json!(points.iter().map(|p| json!([p.0, p.1])).collect::<Vec<_>>())), username, now()]).map_err(e)?;
         }
-        edit(&|_| {})?;
+        holder.edit_traces(std::slice::from_ref(&seg_key))?;
         return Ok(((200, json!({"ok": true})), Some(json!({"segment": seg_key})), vec![tell_python(&[], false)]));
     }
     if route == "way" {
@@ -1137,7 +1140,7 @@ fn free_spots(t: &Timetable, s: u32) -> Vec<P> {
 }
 
 fn vias(t: &Timetable, key: &str) -> Vec<P> {
-    t.map.vias.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?))).collect()
+    t.traces().vias.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?))).collect()
 }
 
 fn drawn_by_hand(key: &str) -> bool {
@@ -1150,6 +1153,7 @@ async fn snap(t: Arc<Timetable>, username: String, data: Map<String, Value>) -> 
     let Some(shape) = trip_shape(&t, &id).ok().flatten() else { return Ok((err(404, "No such trip"), None)) };
     let force = truthy(data.get("force"));
     let (mut done, mut failed) = (0, 0);
+    let mut parts = Vec::new();
     for seg in shape["segments"].as_array().cloned().unwrap_or_default() {
         let (from, to) = (crate::model::text_of(&seg["from"]), crate::model::text_of(&seg["to"]));
         let key = format!("{from}>{to}");
@@ -1160,12 +1164,27 @@ async fn snap(t: Arc<Timetable>, username: String, data: Map<String, Value>) -> 
         if points.len() < 2 || (truthy(data.get("keep")) && truthy(seg.get("traced"))) || (drawn_by_hand(&key) && !force) {
             continue;
         }
-        if t.map.rail.contains(&key) && !force {
+        if t.map().rail.contains(&key) && !force {
             continue;
         }
         let pt = |v: &Value| (v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0));
-        let ends = free_spots(&t, t.by_id[&to]);
-        let way = snap_segment(pt(&points[0]), pt(&points[points.len() - 1]), &ends, &vias(&t, &key)).await;
+        parts.push((key.clone(), pt(&points[0]), pt(&points[points.len() - 1]), free_spots(&t, t.by_id[&to]), vias(&t, &key)));
+    }
+    // Our own router takes several parts at once (a long trip went part by part, a minute and more); the public one
+    // gets them one by one with its pause.
+    let at_once = if own_router() { 8 } else { 1 };
+    let ways: Vec<Option<Vec<P>>> = {
+        use futures::StreamExt;
+        futures::stream::iter(parts.clone().into_iter().map(|(_, a, b, ends, via)| async move {
+            let way = snap_segment(a, b, &ends, &via).await;
+            tokio::time::sleep(pause()).await;
+            way
+        })).buffered(at_once).collect().await
+    };
+    let mut keys = Vec::new();
+    for ((key, ..), way) in parts.iter().zip(ways) {
+        let key = key.clone();
+        keys.push(key.clone());
         {
             let _lock = map_lock().lock().unwrap();
             if drawn_by_hand(&key) && !force {
@@ -1188,11 +1207,10 @@ async fn snap(t: Arc<Timetable>, username: String, data: Map<String, Value>) -> 
                 }
             }
         }
-        tokio::time::sleep(pause()).await;
     }
     let t = if done + failed > 0 {
         let h = crate::tt::holder().ok_or("no timetable")?;
-        tokio::task::spawn_blocking(move || h.edit(|_| ())).await.map_err(|e| e.to_string())??.map(|x| x.1).unwrap_or(t)
+        tokio::task::spawn_blocking(move || h.edit_traces(&keys)).await.map_err(|e| e.to_string())??.unwrap_or(t)
     } else {
         t
     };
@@ -1209,10 +1227,11 @@ fn bulk_parts(t: &Timetable, operator: &str, again: bool) -> Result<IndexMap<(u3
         HashSet::new()
     };
     let mut uses = IndexMap::new();
+    let (m, tr) = (t.map(), t.traces());
     for trip in t.trips.iter().filter(|x| x.4 == operator) {
         for w in trip.7.windows(2) {
             let key = format!("{}>{}", t.station_ids[w[0] as usize], t.station_ids[w[1] as usize]);
-            let traced = t.map.db_segments.contains_key(&key) || t.map.rail.contains(&key);
+            let traced = tr.db.contains_key(&key) || m.rail.contains(&key);
             if t.point(w[0]).is_some() && t.point(w[1]).is_some() && (if again { routed.contains(&key) } else { !traced }) {
                 *uses.entry((w[0], w[1])).or_insert(0) += 1;
             }
@@ -1231,12 +1250,14 @@ fn bulk_start(t: Arc<Timetable>, operator: String, username: String, again: bool
                                      "remaining": uses.len(), "limit": limit}).as_object().unwrap().clone();
     tokio::spawn(async move {
         let mut since_install = Instant::now();
+        let mut keys: Vec<String> = Vec::new();
         for ((a, b), _) in todo {
             if bulk().lock().unwrap().get("running") != Some(&json!(true)) {
                 break;
             }
             let key = format!("{}>{}", t.station_ids[a as usize], t.station_ids[b as usize]);
             let way = snap_segment(t.point(a).unwrap(), t.point(b).unwrap(), &free_spots(&t, b), &vias(&t, &key)).await;
+            keys.push(key.clone());
             let field = if let Some(p) = way {
                 let _lock = map_lock().lock().unwrap();
                 let sql = if again {
@@ -1258,13 +1279,14 @@ fn bulk_start(t: Arc<Timetable>, operator: String, username: String, again: bool
             if since_install.elapsed().as_secs() >= 15 {
                 since_install = Instant::now();
                 if let Some(h) = crate::tt::holder() {
-                    let _ = tokio::task::spawn_blocking(move || h.edit(|_| ())).await;
+                    let k = std::mem::take(&mut keys);
+                    let _ = tokio::task::spawn_blocking(move || h.edit_traces(&k)).await;
                 }
             }
             tokio::time::sleep(pause()).await;
         }
         if let Some(h) = crate::tt::holder() {
-            let _ = tokio::task::spawn_blocking(move || h.edit(|_| ())).await;
+            let _ = tokio::task::spawn_blocking(move || h.edit_traces(&keys)).await;
         }
         let mut b = bulk().lock().unwrap();
         let remaining = (b.get("remaining").and_then(Value::as_i64).unwrap_or(0) - b.get("done").and_then(Value::as_i64).unwrap_or(0)).max(0);
@@ -1284,7 +1306,7 @@ fn link_candidates(t: &Timetable, from: &str, to: &str) -> Result<Vec<Value>, St
     }
     let starts: Vec<u32> = (0..t.trips.len() as u32).filter(|&b| crate::text::line_key(&t.trips[b as usize].2) == want_b).collect();
     let today = today(t);
-    let links: HashMap<(String, i64, String, i64), Value> = t.map.links.iter().map(|x| {
+    let links: HashMap<(String, i64, String, i64), Value> = t.map().links.iter().map(|x| {
         ((py_str(x.get("fromStop")), x.get("arrival").and_then(Value::as_i64).unwrap_or(i64::MIN), py_str(x.get("toStop")), x.get("departure").and_then(Value::as_i64).unwrap_or(i64::MIN)),
          x.get("id").cloned().unwrap_or(Value::Null))
     }).collect();
@@ -1310,8 +1332,9 @@ fn link_candidates(t: &Timetable, from: &str, to: &str) -> Result<Vec<Value>, St
             for n in da.intersection(&db).filter(|&&n| n >= today) {
                 row.1.insert(chrono::Datelike::weekday(&(t.first_day + chrono::Duration::days(*n))).num_days_from_monday());
             }
-            let ba = t.map.block_of.get(&(a as u32));
-            row.2 |= ba.is_some() && ba == t.map.block_of.get(&b);
+            let m = t.map();
+            let ba = m.block_of.get(&(a as u32));
+            row.2 |= ba.is_some() && ba == m.block_of.get(&b);
         }
     }
     let mut out: Vec<Value> = rows.into_values().map(|(mut v, days, tt)| {
@@ -1337,11 +1360,11 @@ pub fn links_get(t: &Timetable, route: &str, q: &HashMap<String, String>) -> Ans
         for k in ["id", "created_at", "username"] {
             d.insert(k.into(), r[k].clone());
         }
-        let found = t.map.manual.get(&py_str(r.get("id"))).is_some_and(|(a, b)| !a.is_empty() && !b.is_empty());
+        let found = t.map().manual.get(&py_str(r.get("id"))).is_some_and(|(a, b)| !a.is_empty() && !b.is_empty());
         d.insert("found".into(), json!(found));
         rows.push(Value::Object(d));
     }
-    let manual: usize = t.map.manual.values().filter(|(a, b)| !a.is_empty() && !b.is_empty()).map(|(a, b)| a.len() + b.len()).sum();
+    let manual: usize = t.map().manual.values().filter(|(a, b)| !a.is_empty() && !b.is_empty()).map(|(a, b)| a.len() + b.len()).sum();
     let from_timetable = t.blocks.iter().map(Vec::len).sum::<usize>() as i64 - manual as i64;
     (200, json!({"links": rows, "fromTimetable": from_timetable}))
 }

@@ -319,7 +319,8 @@ pub fn segment_points(t: &Timetable, a: u32, b: u32, trip: &Trip, k: usize) -> V
         [position_for(t, a, &trip.2, trip, k), position_for(t, b, &trip.2, trip, k + 1)]
     };
     let key = format!("{}>{}", t.station_ids[a as usize], t.station_ids[b as usize]);
-    let Some(points) = t.segments.get(&key).and_then(Value::as_array).filter(|p| !p.is_empty()) else { return ends.to_vec() };
+    let traces = t.traces();
+    let Some(points) = traces.segments.get(&key).and_then(|v| v.as_array()).filter(|p| !p.is_empty()) else { return ends.to_vec() };
     let mut inner: Vec<(f64, f64)> = points.iter().map(|p| (p[0].as_f64().unwrap_or(f64::NAN), p[1].as_f64().unwrap_or(f64::NAN))).collect();
     if meters(ends[0].0, ends[0].1, inner[0].0, inner[0].1) < 1.0 {
         inner.remove(0);

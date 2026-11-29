@@ -1,10 +1,11 @@
 [package]
 name = "emhub"
-version = "2.10.0"
+version = "2.10.1"
 edition = "2021"
 description = "emHUB in Rust: the front server; routes not moved yet go to the Python emHUB behind it"
 
 [dependencies]
+libc = "0.2"
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["full"] }

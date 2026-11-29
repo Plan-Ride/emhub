@@ -150,7 +150,7 @@ fn label(spot: &Value, first: &str) -> String {
 
 fn segment_end(t: &Timetable, a: u32, b: u32, last: bool) -> Option<[f64; 2]> {
     let key = format!("{}>{}", t.station_ids[a as usize], t.station_ids[b as usize]);
-    t.segment_ends.get(&key).map(|e| if last { e[1] } else { e[0] })
+    t.traces().ends.get(&key).map(|e| if last { e[1] } else { e[0] })
 }
 
 fn pinned_spot(t: &Timetable, s: u32, trip: &Trip, k: usize) -> Option<Spot> {

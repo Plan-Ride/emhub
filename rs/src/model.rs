@@ -114,9 +114,8 @@ pub struct Timetable {
     pub central: HashSet<u32>,
     pub children: HashMap<u32, Vec<(u32, Value)>>,
     pub parent_of: HashMap<u32, (u32, Value)>,
-    /// road traces "a>b" (station ids) -> [[lat, lon], ...], drawn in the dashboard or along the railway
-    pub segments: HashMap<String, Value>,
-    pub segment_ends: HashMap<String, [[f64; 2]; 2]>,
+    /// the road traces and the map editor's info: swapped in place when only traces change (a snap), no rebuild
+    traces: std::sync::RwLock<Arc<Traces>>,
     /// (line, first stop's name, first departure) -> trips (same_bus_keys)
     pub by_start: HashMap<(String, String, i64), Vec<u32>>,
     pub city: HashMap<u32, (i64, Value, i64, String, Vec<String>)>,
@@ -131,8 +130,78 @@ pub struct Timetable {
     pub fares: Value,
     pub fare_zones: Value,
     pub days: crate::plan::Days,
-    /// what the map editor reads besides the timetable (built here: build.rs; empty for Python's snapshot)
+}
+
+/// Road traces "a>b" (station ids) -> [[lat, lon], ...], drawn in the dashboard or along the railway, their ends, and
+/// what the map editor reads besides the timetable (built here: build.rs; empty for Python's snapshot).
+#[derive(Default)]
+pub struct Traces {
+    /// shared values: a save copies only the keys, not the points
+    pub segments: HashMap<String, Arc<Value>>,
+    pub ends: HashMap<String, [[f64; 2]; 2]>,
+    /// the traces drawn or snapped (the database's), in its order, and the checkpoints they go through
+    pub db: indexmap::IndexMap<String, Arc<Value>>,
+    pub vias: HashMap<String, Value>,
     pub map: Arc<crate::build::MapInfo>,
+}
+
+fn ends_of(v: &Value) -> Option<[[f64; 2]; 2]> {
+    let a = v.as_array()?;
+    let point = |p: &Value| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?]);
+    Some([point(a.first()?)?, point(a.last()?)?])
+}
+
+impl Traces {
+    pub fn new(b: &crate::build::Build, rail: &HashMap<String, Value>, map: Arc<crate::build::MapInfo>) -> Traces {
+        Traces {
+            db: b.edits.segments.iter().map(|(k, v)| (k.clone(), Arc::new(v.clone()))).collect(),
+            vias: b.edits.vias.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            map,
+            ..Traces::of(b.trace_segments(rail))
+        }
+    }
+
+    pub fn of(segments: HashMap<String, Value>) -> Traces {
+        let ends = segments.iter().filter_map(|(k, v)| Some((k.clone(), ends_of(v)?))).collect();
+        Traces { segments: segments.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(), ends, ..Default::default() }
+    }
+
+    /// These traces with the given keys read again from the build (a snap or a drawn trace): the rest shared.
+    pub fn with(&self, b: &crate::build::Build, rail: &HashMap<String, Value>, keys: &[String]) -> Traces {
+        let mut t = Traces { segments: self.segments.clone(), ends: self.ends.clone(), db: self.db.clone(), vias: self.vias.clone(), map: self.map.clone() };
+        for key in keys {
+            match b.edits.segments.get(key) {
+                Some(v) => match t.db.get_mut(key) { Some(old) => *old = Arc::new(v.clone()), None => { t.db.insert(key.clone(), Arc::new(v.clone())); } },
+                None => { t.db.shift_remove(key); }
+            }
+            match b.edits.vias.get(key) {
+                Some(v) => { t.vias.insert(key.clone(), v.clone()); }
+                None => { t.vias.remove(key); }
+            }
+            let now = b.edits.segments.get(key).or_else(|| rail.get(key)).filter(|p| truthy(Some(p)));
+            t.ends.remove(key);
+            match now {
+                Some(v) => {
+                    if let Some(e) = ends_of(v) { t.ends.insert(key.clone(), e); }
+                    t.segments.insert(key.clone(), Arc::new(v.clone()));
+                }
+                None => { t.segments.remove(key); }
+            }
+        }
+        t
+    }
+}
+
+impl Timetable {
+    pub fn traces(&self) -> Arc<Traces> {
+        self.traces.read().unwrap().clone()
+    }
+    pub fn map(&self) -> Arc<crate::build::MapInfo> {
+        self.traces().map.clone()
+    }
+    pub fn set_traces(&self, traces: Traces) {
+        *self.traces.write().unwrap() = Arc::new(traces);
+    }
 }
 
 fn keyed<T>(map: HashMap<String, T>) -> HashMap<u32, T> {
@@ -161,11 +230,6 @@ impl Timetable {
         }
         let town_keys: Vec<String> = snap.towns.iter().map(|t| t.0.clone()).collect();
         let town_index = word_index(&town_keys.iter().map(|k| k.split(' ').map(str::to_string).collect()).collect::<Vec<_>>());
-        let segment_ends = snap.segments.iter().filter_map(|(k, v)| {
-            let a = v.as_array()?;
-            let point = |p: &Value| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?]);
-            Some((k.clone(), [point(a.first()?)?, point(a.last()?)?]))
-        }).collect();
         let mut by_start: HashMap<(String, String, i64), Vec<u32>> = HashMap::new();
         for (i, t) in snap.trips.iter().enumerate() {
             by_start.entry((t.2.clone(), snap.names[t.7[0] as usize].clone(), t.9[0])).or_default().push(i as u32);
@@ -203,8 +267,7 @@ impl Timetable {
             central: snap.central.into_iter().collect(),
             children: keyed(snap.children),
             parent_of: keyed(snap.parent_of),
-            segment_ends,
-            segments: snap.segments,
+            traces: std::sync::RwLock::new(Arc::new(Traces::of(snap.segments))),
             by_start,
             city: keyed(snap.city),
             city_platforms: snap.city_platforms,
@@ -214,7 +277,6 @@ impl Timetable {
             fares: snap.fares,
             fare_zones: snap.fare_zones,
             days: Default::default(),
-            map: Default::default(),
         })
     }
 

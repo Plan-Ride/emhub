@@ -200,6 +200,9 @@ async fn platforms() -> Result<IndexMap<i64, Plat>, String> {
 }
 
 fn bridge(run: &[Stop3], others: &[&Vec<Stop3>]) -> Vec<Stop3> {
+    if run.is_empty() {
+        return Vec::new(); // 2026-11-29 03:31: an empty run panicked and stopped the nightly refresh
+    }
     let mut out = vec![run[0]];
     for w in run.windows(2) {
         let ((p, tp, op), (q, tq, oq)) = (w[0], w[1]);

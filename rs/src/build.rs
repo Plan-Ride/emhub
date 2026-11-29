@@ -207,6 +207,15 @@ fn object(text: &str) -> Map<String, Value> {
 }
 
 impl Edits {
+    /// The road traces and their checkpoints only (a snap or a drawn trace changes nothing else).
+    pub fn load_traces(conn: &Connection) -> Result<(IndexMap<String, Value>, IndexMap<String, Value>), String> {
+        let json_of = |v: &Value| serde_json::from_str::<Value>(v.as_str().unwrap_or("null")).unwrap_or(Value::Null);
+        let read = |sql: &str| -> Result<IndexMap<String, Value>, String> {
+            Ok(crate::admin::rows(conn, sql, &[])?.iter().map(|r| (crate::model::text_of(&r["segment"]), json_of(&r["points"]))).collect())
+        };
+        Ok((read("SELECT segment, points FROM map_segments")?, read("SELECT segment, points FROM map_vias")?))
+    }
+
     pub fn load(conn: &Connection) -> Result<Edits, String> {
         let mut ed = Edits::default();
         let rows = |sql: &str| crate::admin::rows(conn, sql, &[]);
@@ -220,9 +229,7 @@ impl Edits {
             });
         }
         let json_of = |v: &Value| serde_json::from_str::<Value>(v.as_str().unwrap_or("null")).unwrap_or(Value::Null);
-        for r in rows("SELECT segment, points FROM map_segments")? {
-            ed.segments.insert(crate::model::text_of(&r["segment"]), json_of(&r["points"]));
-        }
+        (ed.segments, ed.vias) = Edits::load_traces(conn)?;
         for r in rows("SELECT * FROM map_stations")? {
             let mut d = object(r["data"].as_str().unwrap_or("{}"));
             d.insert("name".into(), r["name"].clone());
@@ -239,9 +246,6 @@ impl Edits {
         }
         for r in rows("SELECT * FROM map_ways")? {
             ed.ways.insert(crate::model::text_of(&r["way_key"]), object(r["data"].as_str().unwrap_or("{}")));
-        }
-        for r in rows("SELECT * FROM map_vias")? {
-            ed.vias.insert(crate::model::text_of(&r["segment"]), json_of(&r["points"]));
         }
         for r in rows("SELECT id, kind, data FROM submissions WHERE status='approved' AND kind IN ('stop', 'trip') ORDER BY id")? {
             let mut d = object(r["data"].as_str().unwrap_or("{}"));
@@ -1323,6 +1327,18 @@ impl Build {
     }
 
     /// The snapshot Python's timetable.snapshot() writes, with the railway traces and the extras (fares, zones).
+    /// The road traces: the database's, then the railway's under them.
+    pub fn trace_segments(&self, rail_traces: &HashMap<String, Value>) -> HashMap<String, Value> {
+        let mut segments = HashMap::new();
+        for key in self.edits.segments.keys().chain(rail_traces.keys()) {
+            let points = self.edits.segments.get(key).or_else(|| rail_traces.get(key));
+            if let Some(p) = points.filter(|p| truthy(Some(p))) {
+                segments.insert(key.clone(), p.clone());
+            }
+        }
+        segments
+    }
+
     pub fn snapshot(&self, generation: i64, rail_traces: &HashMap<String, Value>, fares: Value, fare_zones: Value) -> Snapshot {
         let groups = self.station_groups();
         let mut service_index: HashMap<&Key, i64> = HashMap::new();
@@ -1333,13 +1349,7 @@ impl Build {
         }
         let trips = self.trips.iter().map(|t| Trip(t.feed.clone(), t.id.clone(), t.line.clone(), t.headsign.clone(), t.operator.clone(), t.mode.clone(),
                                                    *service_index.get(&t.service).unwrap_or(&-1), t.st.iter().map(|&s| s as u32).collect(), t.arr.clone(), t.dep.clone(), t.plat.clone())).collect();
-        let mut segments = HashMap::new();
-        for key in self.edits.segments.keys().chain(rail_traces.keys()) {
-            let points = self.edits.segments.get(key).or_else(|| rail_traces.get(key));
-            if let Some(p) = points.filter(|p| truthy(Some(p))) {
-                segments.insert(key.clone(), p.clone());
-            }
-        }
+        let segments = self.trace_segments(rail_traces);
         let u = |v: &[usize]| v.iter().map(|&s| s as u32).collect::<Vec<u32>>();
         let mut deleted: Vec<u32> = self.deleted.iter().map(|&s| s as u32).collect();
         deleted.sort();
@@ -1369,9 +1379,7 @@ pub struct MapInfo {
     pub moved: HashSet<String>,
     pub ways: IndexMap<String, Map<String, Value>>,
     pub routes: HashSet<String>,
-    pub vias: HashMap<String, Value>,
-    /// the traces drawn or snapped (the database's), in its order; rail: the railway's under them
-    pub db_segments: IndexMap<String, Value>,
+    /// the railway's traces (the database's and the checkpoints are in model::Traces: swapped without a rebuild)
     pub rail: HashSet<String>,
     /// each trip's way (route_key): None for riders' submitted trips
     pub route_keys: Vec<Option<String>>,
@@ -1406,8 +1414,6 @@ impl Build {
             moved: self.edits.stops.keys().cloned().collect(),
             ways: self.edits.ways.clone(),
             routes: self.edits.routes.keys().cloned().collect(),
-            vias: self.edits.vias.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            db_segments: self.edits.segments.clone(),
             rail: rail.keys().cloned().collect(),
             route_keys,
             own,
@@ -1425,6 +1431,21 @@ impl Build {
     }
 
     /// The map's edits read again from the database (hub.load_map_edits).
+    /// These segments' traces and checkpoints read again from the database, in its order (rowid).
+    pub fn reload_traces(&mut self, conn: &Connection, keys: &[String]) -> Result<(), String> {
+        let json_of = |v: &Value| serde_json::from_str::<Value>(v.as_str().unwrap_or("null")).unwrap_or(Value::Null);
+        for (table, into) in [("map_segments", &mut self.edits.segments), ("map_vias", &mut self.edits.vias)] {
+            for key in keys {
+                let row = crate::admin::rows(conn, &format!("SELECT points FROM {table} WHERE segment=?1"), &[key as &dyn rusqlite::ToSql])?;
+                match row.first() {
+                    Some(r) => { into.insert(key.clone(), json_of(&r["points"])); }
+                    None => { into.shift_remove(key); }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn reload_edits(&mut self, conn: &Connection) -> Result<(), String> {
         self.edits = Edits::load(conn)?;
         Ok(())

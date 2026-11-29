@@ -523,7 +523,7 @@ pub fn timetable_query(t: &Timetable, route: &str, q: &HashMap<String, String>, 
                 .map(|w| {
                     w[0].iter()
                         .flat_map(|x| w[1].iter().map(move |y| format!("{x}>{y}")))
-                        .find_map(|key| t.segments.get(&key).cloned())
+                        .find_map(|key| t.traces().segments.get(&key).map(|v| (**v).clone()))
                         .unwrap_or_else(|| json!([]))
                 })
                 .collect();

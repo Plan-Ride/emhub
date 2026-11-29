@@ -57,10 +57,11 @@ impl Holder {
         let fares = crate::admin_writes::fares_load(&crate::admin_views::full_setting(&conn, "fares"));
         let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut t = Timetable::from_snapshot(b.build.snapshot(generation, &b.rail, fares, zones()))?;
-        t.map = Arc::new(b.build.map_info(&b.rail));
+        t.set_traces(crate::model::Traces::new(&b.build, &b.rail, Arc::new(b.build.map_info(&b.rail))));
         let t = Arc::new(t);
         *self.current.write().unwrap() = Some(t.clone());
         (self.on_install)(t.clone());
+        give_back();
         Ok(t)
     }
 
@@ -106,10 +107,31 @@ impl Holder {
         Ok(Some((r, t)))
     }
 
+    /// A save that changed only road traces (snap, bulk snap, a drawn segment): the traces and the editor's info swapped
+    /// into the timetable in use, in a fraction of a second, instead of a whole new timetable (2-3 s and ~1 GB each).
+    pub fn edit_traces(&self, keys: &[String]) -> Result<Option<Arc<Timetable>>, String> {
+        let conn = crate::admin::open()?;
+        let mut slot = self.built.lock().unwrap();
+        let Some(built) = slot.as_mut() else { return Ok(None) };
+        let Some(t) = self.current() else { return Ok(None) };
+        self.edits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        built.build.reload_traces(&conn, keys)?;
+        let traces = t.traces().with(&built.build, &built.rail, keys);
+        t.set_traces(traces);
+        Ok(Some(t))
+    }
+
     /// The edits as the build holds them (for tests and the editor's checks).
     pub fn with_build<R>(&self, f: impl FnOnce(&Build) -> R) -> Option<R> {
         self.built.lock().unwrap().as_ref().map(|b| f(&b.build))
     }
+}
+
+/// The memory a swap freed handed back to the system: glibc keeps it in its per-thread pools otherwise, and the
+/// server grew by ~1 GB every few saves until the LXC ran out (2026-11-29).
+fn give_back() {
+    // SAFETY: malloc_trim only releases free heap memory; no pointers are touched.
+    unsafe { libc::malloc_trim(0) };
 }
 
 /// What the feed folder holds (names, sizes, times): a new download or sadzv day shows here.
