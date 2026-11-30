@@ -79,6 +79,46 @@ fn zone_text(z: &Value) -> String {
     crate::model::text_of(z)
 }
 
+/// IDS BBSK Appendix 7: for each pair of zones, the zones a passenger may be in on a ticket between them (a Časovka
+/// covers exactly these); built from the PDF by tools/ids_routes.py into HUB_HOME/ids_bbsk_routes.json.
+#[derive(serde::Deserialize)]
+pub struct Routes {
+    names: std::collections::BTreeMap<String, String>,
+    routes: Vec<Vec<u32>>,
+    pairs: HashMap<String, u32>,
+}
+
+impl Routes {
+    /// The permitted zones between [a] and [b] (either way round), or None when the matrix doesn't have the pair.
+    pub fn between(&self, a: u32, b: u32) -> Option<&[u32]> {
+        let i = self.pairs.get(&format!("{a}-{b}")).or_else(|| self.pairs.get(&format!("{b}-{a}")))?;
+        self.routes.get(*i as usize).map(Vec::as_slice)
+    }
+}
+
+pub fn routes() -> Option<&'static Routes> {
+    static ROUTES: std::sync::OnceLock<Option<Routes>> = std::sync::OnceLock::new();
+    ROUTES.get_or_init(|| {
+        let home = std::env::var("HUB_HOME").unwrap_or_else(|_| "/opt/emhub".into());
+        let text = std::fs::read_to_string(format!("{home}/ids_bbsk_routes.json")).ok()?;
+        serde_json::from_str(&text).map_err(|e| eprintln!("[emhub-rs] ids_bbsk_routes.json: {e}")).ok()
+    }).as_ref()
+}
+
+/// GET fares/zones: ?a=&b= the zones permitted between two zones; without them the zones with their names (the app's
+/// Časovka zone picker).
+pub fn zones_query(q: &HashMap<String, String>) -> (u16, Value) {
+    let Some(r) = routes() else { return (503, json!({"error": "zone matrix not loaded"})) };
+    let num = |k: &str| q.get(k).and_then(|v| v.trim().parse::<u32>().ok());
+    match (num("a"), num("b")) {
+        (Some(a), Some(b)) => match r.between(a, b) {
+            Some(z) => (200, json!({"zones": z})),
+            None => (404, json!({"error": "no such pair of zones"})),
+        },
+        _ => (200, json!({"zones": r.names.iter().map(|(k, v)| json!([k.parse::<u32>().unwrap_or(0), v])).collect::<Vec<_>>()})),
+    }
+}
+
 /// The tariff id of an operator's lines (fares.tariff_of).
 fn tariff_of(table: &Value, operator: &str) -> Option<String> {
     let name = operator.to_lowercase();
@@ -114,6 +154,12 @@ pub fn add_tariffs(table: &Value, data: &Value, zones: &Zones, journeys: &mut [V
                     };
                     if let Some(n) = data["units"].get(format!("{}-{}", zone_text(&a), zone_text(&b))) {
                         leg["units"] = n.clone();
+                    }
+                    // the zones this leg may pass through: a Časovka covers it when they are all among the pass's
+                    if let (Some(r), Some(x), Some(y)) = (routes(), a.as_f64(), b.as_f64()) {
+                        if let Some(z) = r.between(x as u32, y as u32) {
+                            leg["zoneRoute"] = json!(z);
+                        }
                     }
                 }
             }

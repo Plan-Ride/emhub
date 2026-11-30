@@ -41,7 +41,7 @@ impl Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/timetable/status,admin/fares,admin/timetable/*,auth,admin/stats,mailbox,admin/fleet,admin/server,admin/demo,demo,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,admin/templates,admin/templates/*,map,admin/releases/*,admin/site,admin/site/*,site,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares,post:admin").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,fares/zones,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/timetable/status,admin/fares,admin/timetable/*,auth,admin/stats,mailbox,admin/fleet,admin/server,admin/demo,demo,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,admin/templates,admin/templates/*,map,admin/releases/*,admin/site,admin/site/*,site,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares,post:admin").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -640,7 +640,7 @@ async fn shares_and_eta_inner(hub: &Arc<Hub>, peer: SocketAddr, path: &str, rout
 }
 
 /// The public routes outside /api/v1/timetable/ that Rust answers.
-const OUTSIDE_TIMETABLE: [&str; 6] = ["community/delay", "p2p/pack", "p2p/boards", "p2p/key", "notices", "fares"];
+const OUTSIDE_TIMETABLE: [&str; 7] = ["community/delay", "p2p/pack", "p2p/boards", "p2p/key", "notices", "fares", "fares/zones"];
 
 fn slovak_point(q: &HashMap<String, String>) -> Option<(f64, f64)> {
     let lat: f64 = q.get("lat")?.trim().parse().ok()?;
@@ -685,6 +685,7 @@ pub fn public_query(t: &Timetable, route: &str, q: &HashMap<String, String>, gps
         }
         "notices" => Ok((200, json!({"notices": crate::community::active_notices()?}))),
         "fares" => Ok((200, t.fares.clone())),
+        "fares/zones" => Ok(crate::fares::zones_query(q)),
         _ => Ok((404, json!({"error": "Not found"}))),
     }
 }
