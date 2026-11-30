@@ -242,13 +242,16 @@ fn bridge_back(run: &[Stop3], others: &[&Vec<Stop3>], stop_of: &HashMap<i64, Pla
         best.map_or(pid, |b| b.1)
     };
     let consecutive = |r: &[Stop3]| r.windows(2).all(|x| x[1].2 - x[0].2 == 1);
+    if run.is_empty() {
+        return Vec::new(); // 2026-11-30 03:32: as bridge's, an empty run panicked and stopped the nightly refresh
+    }
     let mut out = vec![run[0]];
     for w in run.windows(2) {
         let ((p, tp, op), (q, tq, oq)) = (w[0], w[1]);
         let missing = oq - op - 1;
         if missing > 0 {
             for other in others {
-                if !consecutive(other) || stop(other[other.len() - 1].0) != stop(run[0].0) {
+                if other.is_empty() || !consecutive(other) || stop(other[other.len() - 1].0) != stop(run[0].0) {
                     continue;
                 }
                 let back: Vec<Stop3> = other.iter().rev().copied().collect();
@@ -405,8 +408,11 @@ pub async fn collect(folder: &Path) -> Result<bool, String> {
                     if let Ok(v) = sadzv_call("getPlatformsDataWithHistory", Some(body.clone())).await {
                         let mut ps: Vec<Value> = v["platforms"].as_array().cloned().unwrap_or_default();
                         ps.sort_by_key(|x| int_of(x.get("stopOrder").unwrap_or(&json!(0))));
-                        return Some(ps.iter().filter(|x| crate::model::truthy(x.get("platformId")) && crate::model::truthy(x.get("departureTime")))
-                            .map(|x| (int_of(&x["platformId"]), int_of(&x["departureTime"]), int_of(x.get("stopOrder").unwrap_or(&json!(0))))).collect());
+                        let run: Vec<Stop3> = ps.iter().filter(|x| crate::model::truthy(x.get("platformId")) && crate::model::truthy(x.get("departureTime")))
+                            .map(|x| (int_of(&x["platformId"]), int_of(&x["departureTime"]), int_of(x.get("stopOrder").unwrap_or(&json!(0))))).collect();
+                        // a route sadzv answers without stops (29 and 30 Nov) is one without a stop list, like an unanswered one:
+                        // as an empty run every step after this panicked on its first or last stop
+                        return (!run.is_empty()).then_some(run);
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(1 + attempt * 2)).await;
                 }
@@ -564,7 +570,14 @@ async fn update(fetch_feeds: bool) {
     }
     // just after midnight sadzv still lists yesterday's trips: a restart then mustn't call the day broken (29 Nov)
     let early = bratislava().hour() < 3;
-    match if early { Ok(false) } else { collect(&folder).await } {
+    // in its own task: a panic in one odd trip costs that day's read (logged), not the nightly refresher (29, 30 Nov)
+    let read = if early {
+        Ok(false)
+    } else {
+        let f = folder.clone();
+        tokio::spawn(async move { collect(&f).await }).await.unwrap_or_else(|e| Err(format!("crashed: {e}")))
+    };
+    match read {
         Ok(true) => {
             state().lock().unwrap().downloads.insert(CITY_FEED.into(), (now(), "read".into()));
         }

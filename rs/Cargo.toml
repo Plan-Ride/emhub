@@ -1,6 +1,6 @@
 [package]
 name = "emhub"
-version = "2.12.0"
+version = "2.12.1"
 edition = "2021"
 description = "emHUB in Rust: the front server; routes not moved yet go to the Python emHUB behind it"
 

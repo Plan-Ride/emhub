@@ -108,6 +108,15 @@ async fn main() {
         eprintln!("quick swap equals a whole rebuild: {same} ({} traces, {} in the database)", whole.segments.len(), whole.db.len());
         return;
     }
+    // emhub collect: sadzv's city day read once into HUB_GTFS_DIR (what the nightly refresh does; for a missed night)
+    if args.len() == 2 && args[1] == "collect" {
+        let _ = community::DB_PATH.set(crate::community::db_path());
+        match downloads::collect(&build::gtfs_dir()).await {
+            Ok(saved) => println!("city day read, saved: {saved}"),
+            Err(e) => { eprintln!("city day not read: {e}"); std::process::exit(1) }
+        }
+        return;
+    }
     // emhub build <out.json>: the timetable built here, written as Python's snapshot (for comparing)
     if args.len() == 3 && args[1] == "build" {
         let _ = community::DB_PATH.set(crate::community::db_path());
