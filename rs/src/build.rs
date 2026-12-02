@@ -364,6 +364,9 @@ pub struct Build {
     pub foot: Vec<Vec<(u32, i64)>>,
     way_keys: Option<Vec<Option<String>>>,
     trains_only: HashSet<usize>,
+    /// OpenStreetMap's bus stop posts (lat, lon, name, platform number), from osm-posts.json (downloads::osm_posts).
+    osm_posts: std::sync::Arc<Vec<Post>>,
+    osm_noted: bool,
     pub edits: Edits,
     pub log: Vec<String>,
 }
@@ -387,6 +390,7 @@ impl Build {
     /// feeds: (name, zip) in the feed list's order; city: sadzv's days; dpmbb: dpmbb.json.
     pub fn new(feeds: &[(String, std::path::PathBuf)], today: NaiveDate, city: Vec<Value>, dpmbb: Option<Value>, edits: Edits) -> Build {
         let mut b = Build { built: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()), first_day: today - Duration::days(DAYS_BACK), edits, ..Default::default() };
+        b.osm_posts = std::sync::Arc::new(load_posts(&gtfs_dir().join("osm-posts.json")));
         let mut stops: IndexMap<Key, Stop> = IndexMap::new();
         let mut raw: Vec<RawTrip> = Vec::new();
         for (feed, path) in feeds {
@@ -1177,6 +1181,117 @@ impl Build {
         if self.deleted != was {
             self.cut();
         }
+        self.add_osm_posts();
+        self.add_station_platforms();
+    }
+
+    /// 2.15.0: the platform each trip leaves from at a bus station, from the operator's per-platform departure lists
+    /// (gtfs/station-platforms.json: {"stations": {"Zvolen, AS": {"060101/13": "13", ...}}}; key = line/trip number of
+    /// the CIS trip id L<line>-<date>-<dir>-<trip>).
+    fn add_station_platforms(&mut self) {
+        let Ok(text) = std::fs::read_to_string(gtfs_dir().join("station-platforms.json")) else { return };
+        let Ok(d) = serde_json::from_str::<Value>(&text) else {
+            self.note("station-platforms.json: not read");
+            return;
+        };
+        let Some(stations) = d["stations"].as_object() else { return };
+        for (name, table) in stations {
+            let Some(table) = table.as_object() else { continue };
+            let mut set = 0;
+            for t in &mut self.trips {
+                let Some((line, rest)) = t.id.strip_prefix('L').and_then(|r| r.split_once('-')) else { continue };
+                let Some(p) = rest.rsplit('-').next().and_then(|n| table.get(&format!("{line}/{n}"))).and_then(Value::as_str) else { continue };
+                // the trip leaves from there: not where it ends
+                for k in 0..t.st.len().saturating_sub(1) {
+                    if self.names[t.st[k]] == *name {
+                        t.plat[k] = p.to_string();
+                        set += 1;
+                    }
+                }
+            }
+            self.log.push(format!("{name}: {set} departures given their platform from the operator's list ({} listed)", table.len()));
+        }
+    }
+
+    /**
+     * OpenStreetMap's stop posts as a station's places, where the dashboard has none: each at its real spot with its
+     * number. A bus then stops at the one its road trace ends at, or the one on its side of the road (query::platform_for);
+     * the dashboard's snapping ends traces at them too. Stations an admin set up (places, sub-stations), central ones and
+     * bus stations (more than 4 posts) are left alone.
+     */
+    fn add_osm_posts(&mut self) {
+        if self.osm_posts.is_empty() {
+            return;
+        }
+        let cell = |lat: f64, lon: f64| ((lat * 100.0).floor() as i32, (lon * 100.0).floor() as i32);
+        let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for s in 0..self.names.len() {
+            if let (Some(la), Some(lo)) = (self.lat[s], self.lon[s]) {
+                grid.entry(cell(la, lo)).or_default().push(s);
+            }
+        }
+        let mut found: HashMap<usize, Vec<&Post>> = HashMap::new();
+        for p in self.osm_posts.iter() {
+            let (ci, cj) = cell(p.0, p.1);
+            // every station of that stop: the same stop is a station per feed (regional, city, ...)
+            for di in -1..=1 {
+                for dj in -1..=1 {
+                    for &s in grid.get(&(ci + di, cj + dj)).into_iter().flatten() {
+                        let d = meters(p.0, p.1, self.lat[s].unwrap(), self.lon[s].unwrap());
+                        if if p.2.is_empty() { d <= 25.0 } else { d <= 200.0 && same_stop(&p.2, &self.names[s]) } {
+                            found.entry(s).or_default().push(p);
+                        }
+                    }
+                }
+            }
+        }
+        let mut added = 0;
+        let mut station_notes = Vec::new();
+        for (s, posts) in found {
+            if self.children.contains_key(&s) || self.parent_of.contains_key(&s) || self.deleted.contains(&s) {
+                continue;
+            }
+            let mut kept: Vec<&Post> = Vec::new();
+            for p in posts {
+                if !kept.iter().any(|k| meters(k.0, k.1, p.0, p.1) < 5.0) {
+                    kept.push(p);
+                }
+            }
+            let numbered: Vec<&Post> = kept.iter().copied().filter(|p| !p.3.is_empty()).collect();
+            // 2.14.1: a bus station (numbered platforms in OpenStreetMap). Positions and numbers only: which bus leaves from
+            // which platform no source says, so it is wired in the dashboard (lines, directions, a trace ended at a bay).
+            let bus_station = kept.len() > 4 && kept.len() <= 40 && numbered.len() * 10 >= kept.len() * 6;
+            if let Some(own) = self.places.get_mut(&s) {
+                // drawn in the dashboard: its spots without a number take the platform's within 12 m, where they stay
+                if bus_station {
+                    let (named, lone, undrawn) = number_spots(own, &numbered);
+                    station_notes.push(format!("{}: {named} spots numbered from OpenStreetMap; spots with no platform there: {lone}; platforms not drawn: {undrawn}",
+                                               self.names[s]));
+                }
+                continue;
+            }
+            if bus_station {
+                // "osm-station": shown and wired like an admin's places; road_side doesn't guess a side for them
+                self.places.insert(s, json!(numbered.iter().map(|p| json!({"lat": p.0, "lon": p.1, "label": "", "platform": p.3, "lines": [], "directions": [], "source": "osm-station"})).collect::<Vec<_>>()));
+                station_notes.push(format!("{}: {} platforms from OpenStreetMap, not wired yet", self.names[s], numbered.len()));
+                continue;
+            }
+            if kept.len() > 4 || self.central.contains(&s) {
+                continue;
+            }
+            self.places.insert(s, json!(kept.iter().map(|p| json!({"lat": p.0, "lon": p.1, "label": "", "platform": p.3, "lines": [], "directions": [], "source": "osm"})).collect::<Vec<_>>()));
+            added += 1;
+        }
+        if !self.osm_noted {
+            station_notes.sort();
+            for n in &station_notes {
+                self.note(n);
+            }
+        }
+        if !self.osm_noted {
+            self.osm_noted = true;
+            self.note(&format!("OpenStreetMap: {} bus stop posts, on {added} stations", self.osm_posts.len()));
+        }
     }
 
     fn footpaths(&mut self) {
@@ -1536,6 +1651,63 @@ pub fn build_rail_traces(b: &Build, shapes: &HashMap<String, Vec<(f64, f64)>>) -
 
 // ---- the whole load (timetable.load): feeds, city days, DPMBB, edits, railway traces
 
+/// An OpenStreetMap bus stop post: (lat, lon, name, platform number).
+pub type Post = (f64, f64, String, String);
+
+/// osm-posts.json: [[lat, lon, name, ref], ...]; none when missing or unreadable.
+fn load_posts(path: &std::path::Path) -> Vec<Post> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
+    rows.iter().filter_map(|r| Some((r[0].as_f64()?, r[1].as_f64()?, r[2].as_str().unwrap_or("").to_string(), r[3].as_str().unwrap_or("").to_string()))).collect()
+}
+
+/// A post's name and a station's name say the same stop: every word of the station's own part (after the town) starts a
+/// word of the post's name or the other way round ("Nám.SNP" and "Námestie SNP"; "AS" and "Autobusová stanica").
+/// 2.14.1: a bus station's spots drawn in the dashboard without a number take the number of the OpenStreetMap platform
+/// within 12 m (nearest pairs first, each number once; spots keep their own position). Returns (numbered now, spots with
+/// no platform near, platforms with no spot near).
+pub fn number_spots(places: &mut Value, posts: &[&Post]) -> (usize, usize, usize) {
+    let Some(spots) = places.as_array_mut() else { return (0, 0, 0) };
+    let at = |p: &Value| Some((p.get("lat")?.as_f64()?, p.get("lon")?.as_f64()?));
+    let has = |p: &Value| p.get("platform").and_then(Value::as_str).is_some_and(|x| !x.trim().is_empty());
+    let mut used: HashSet<String> = spots.iter().filter(|p| has(p)).filter_map(|p| p["platform"].as_str().map(|x| x.trim().to_string())).collect();
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, spot) in spots.iter().enumerate() {
+        let Some((la, lo)) = at(spot).filter(|_| !has(spot)) else { continue };
+        for (j, post) in posts.iter().enumerate() {
+            let d = meters(la, lo, post.0, post.1);
+            if d <= 12.0 {
+                pairs.push((d, i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut done, mut taken): (HashSet<usize>, HashSet<usize>) = (HashSet::new(), HashSet::new());
+    for (_, i, j) in pairs {
+        if done.contains(&i) || taken.contains(&j) || used.contains(&posts[j].3) {
+            continue;
+        }
+        spots[i]["platform"] = json!(posts[j].3);
+        spots[i]["platformFrom"] = json!("osm");
+        used.insert(posts[j].3.clone());
+        done.insert(i);
+        taken.insert(j);
+    }
+    let lone = spots.iter().filter(|p| !has(p)).count();
+    let undrawn = posts.iter().filter(|p| !spots.iter().any(|s| at(s).is_some_and(|(la, lo)| meters(la, lo, p.0, p.1) <= 12.0))).count();
+    (done.len(), lone, undrawn)
+}
+
+pub fn same_stop(post: &str, station: &str) -> bool {
+    let own = station.split_once(',').map_or(station, |(_, rest)| rest);
+    let (a, b) = (fold(own), fold(post));
+    if a.is_empty() {
+        return fold(station).iter().all(|w| b.contains(w));
+    }
+    let initials: String = b.iter().filter_map(|w| w.chars().next()).collect();
+    a.iter().all(|w| b.iter().any(|x| x.starts_with(w.as_str()) || w.starts_with(x.as_str())) || initials.contains(w.as_str()))
+}
+
 pub fn gtfs_dir() -> std::path::PathBuf {
     std::env::var("HUB_GTFS_DIR").map(Into::into).unwrap_or_else(|_| std::path::Path::new(&crate::community::db_path()).with_file_name("gtfs"))
 }
@@ -1609,4 +1781,29 @@ pub fn command(out: &str) -> Result<(), String> {
     eprintln!("[timetable] built {} trips, {} stations in {:.1} s", snap.trips.len(), snap.names.len(), started.elapsed().as_secs_f64());
     let file = std::fs::File::create(out).map_err(|e| e.to_string())?;
     serde_json::to_writer(std::io::BufWriter::new(file), &snap).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod osm_tests {
+    use super::same_stop;
+
+    #[test]
+    fn a_post_matches_its_stop_by_name() {
+        assert!(same_stop("Zvolen, Námestie SNP", "Zvolen, Nám.SNP"));
+        assert!(same_stop("Námestie SNP", "Zvolen, Nám.SNP"));
+        assert!(same_stop("Autobusová stanica", "Zvolen, AS"));
+        assert!(same_stop("Zlatý Potok, konečná", "Zvolen, Zlatý Potok konečná"));
+        assert!(!same_stop("Poľana", "Zvolen, Nám.SNP"));
+        assert!(!same_stop("Štefánikova", "Zvolen, ul.Kozáčeka Centrum"));
+    }
+
+    #[test]
+    fn spots_take_the_nearest_platform_number_once() {
+        let posts: Vec<super::Post> = vec![(48.0, 19.0, "AS".into(), "1".into()), (48.0001, 19.0, "AS".into(), "2".into()), (48.01, 19.0, "AS".into(), "3".into())];
+        let refs: Vec<&super::Post> = posts.iter().collect();
+        let mut places = serde_json::json!([{"lat": 48.00002, "lon": 19.0}, {"lat": 48.00009, "lon": 19.0}, {"lat": 48.00003, "lon": 19.0, "platform": "2"}, {"lat": 47.0, "lon": 19.0}]);
+        assert_eq!(super::number_spots(&mut places, &refs), (1, 2, 1));
+        assert_eq!(places[0]["platform"], "1");
+        assert!(places[1].get("platform").is_none()); // 2 is the admin's already
+    }
 }

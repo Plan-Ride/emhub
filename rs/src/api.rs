@@ -41,7 +41,7 @@ impl Hub {
             backend,
             timetable: RwLock::new(None),
             app_keys: env("HUB_APP_KEYS", "dev-key").split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect(),
-            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,fares/zones,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/timetable/status,admin/fares,admin/timetable/*,auth,admin/stats,mailbox,admin/fleet,admin/server,admin/demo,demo,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,admin/templates,admin/templates/*,map,admin/releases/*,admin/site,admin/site/*,site,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares,post:admin").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
+            routes: env("HUB_RS_ROUTES", "stops,departures,trip,path,community/delay,gtfs-rt,bus,plan,weather,drive,offline,offline/region,p2p/pack,p2p/boards,p2p/key,notices,fares,fares/zones,admin/events,admin/me,admin/notices,admin/replies,admin/audit,admin/labels,admin/releases,admin/bugs,admin/bugs/:n,admin/bugs/:n/images/:n,admin/bugs/:n/video,admin/community/trips,admin/community/reports,admin/community/stats,admin/admins,admin/settings,admin/timetable/searches,admin/timetable/status,admin/fares,admin/timetable/*,auth,admin/stats,mailbox,admin/fleet,admin/server,admin/demo,demo,admin/feeds/health,admin/lines,admin/submissions,admin/submissions/:n/images/:n,admin/templates,admin/templates/*,map,admin/releases/*,admin/site,admin/site/*,site,post:community/reports,post:community/crowd,post:bugs,post:submissions,shares,post:admin").split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect(),
             secure: env("HUB_PUBLIC_URL", "http://localhost:8080").starts_with("https://"),
             db_path: env("HUB_DB", "hub.db"),
             limiter: Mutex::new(HashMap::new()),
@@ -339,7 +339,7 @@ async fn entry_pages(hub: Arc<Hub>, peer: SocketAddr, path: &str, request: Reque
     if !hub.app_keys.iter().any(|k| same(&given, k)) {
         return error(&hub, 401, "Missing or wrong app key");
     }
-    let kind = match route.as_str() { _ if timetable_route => "timetable", "p2p/pack" => "p2p", "p2p/boards" => "ask", _ => "" };
+    let kind = match route.as_str() { _ if timetable_route => "timetable", "p2p/pack" => "p2p", "p2p/boards" | "gtfs-rt" => "ask", _ => "" };
     if !kind.is_empty() && !hub.allow(kind, &client_ip(request.headers(), peer)) {
         return error(&hub, 429, "Too many requests");
     }
@@ -369,6 +369,19 @@ async fn entry_pages(hub: Arc<Hub>, peer: SocketAddr, path: &str, request: Reque
             *response.body_mut() = Body::empty();
         }
         return response;
+    }
+    if route == "gtfs-rt" {
+        let gps = crate::live::gps().await;
+        return match tokio::task::spawn_blocking(move || gtfs_rt(&tt, &gps)).await {
+            Ok(Ok(bytes)) => {
+                let mut response = Response::new(if head { Body::empty() } else { Body::from(bytes) });
+                response.headers_mut().insert("content-type", HeaderValue::from_static("application/x-protobuf"));
+                response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+                response
+            }
+            Ok(Err(message)) => error(&hub, 500, &message),
+            Err(_) => error(&hub, 500, "Server error"),
+        };
     }
     let gps = if matches!(route.as_str(), "bus" | "p2p/pack" | "p2p/boards") { Some(crate::live::gps().await) } else { None };
     let result = tokio::task::spawn_blocking(move || {
@@ -640,7 +653,68 @@ async fn shares_and_eta_inner(hub: &Arc<Hub>, peer: SocketAddr, path: &str, rout
 }
 
 /// The public routes outside /api/v1/timetable/ that Rust answers.
-const OUTSIDE_TIMETABLE: [&str; 7] = ["community/delay", "p2p/pack", "p2p/boards", "p2p/key", "notices", "fares", "fares/zones"];
+const OUTSIDE_TIMETABLE: [&str; 8] = ["gtfs-rt", "community/delay", "p2p/pack", "p2p/boards", "p2p/key", "notices", "fares", "fares/zones"];
+
+/// 2.14: GET gtfs-rt, the delays riders and GPS give now as a GTFS-Realtime feed (protobuf, FULL_DATASET): one
+/// TripUpdate per bus with a delay, trip_id "<feed>:<trip_id>" as in emHUB's timetable, start_date its service day.
+fn gtfs_rt(t: &Timetable, gps: &crate::live::Gps) -> Result<Vec<u8>, String> {
+    let reported = crate::community::reported_since(crate::community::now() - 45 * 60)?;
+    let mut delay_of = |keys: &[String]| keys.iter().filter(|k| reported.contains(*k)).find_map(|k| crate::community::trip_delay(k).ok().flatten());
+    let vehicles = crate::live::vehicles(t, crate::community::now(), (47.0, 16.5, 50.0, 23.0), &mut delay_of, gps, true);
+    let mut feed = Vec::new();
+    let mut header = Vec::new();
+    pb_bytes(&mut header, 1, b"2.0");
+    pb_varint_field(&mut header, 2, 0);
+    pb_varint_field(&mut header, 3, crate::community::now() as u64);
+    pb_bytes(&mut feed, 1, &header);
+    for v in vehicles.iter().filter(|v| v["delay"].is_i64()) {
+        let id = v["tripId"].as_str().unwrap_or("");
+        let Some((trip_id, day)) = id.rsplit_once(':') else { continue };
+        let mut trip = Vec::new();
+        pb_bytes(&mut trip, 1, trip_id.as_bytes());
+        pb_bytes(&mut trip, 3, day.as_bytes());
+        let mut update = Vec::new();
+        pb_bytes(&mut update, 1, &trip);
+        pb_varint_field(&mut update, 5, v["delay"].as_i64().unwrap_or(0) as i32 as i64 as u64);
+        let mut entity = Vec::new();
+        pb_bytes(&mut entity, 1, id.as_bytes());
+        pb_bytes(&mut entity, 3, &update);
+        pb_bytes(&mut feed, 2, &entity);
+    }
+    Ok(feed)
+}
+
+fn pb_varint(out: &mut Vec<u8>, mut x: u64) {
+    while x >= 0x80 {
+        out.push((x as u8) | 0x80);
+        x >>= 7;
+    }
+    out.push(x as u8);
+}
+
+fn pb_varint_field(out: &mut Vec<u8>, field: u64, x: u64) {
+    pb_varint(out, field << 3);
+    pb_varint(out, x);
+}
+
+fn pb_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+    pb_varint(out, field << 3 | 2);
+    pb_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+#[cfg(test)]
+mod pb_tests {
+    #[test]
+    fn varints() {
+        let mut out = Vec::new();
+        super::pb_varint_field(&mut out, 5, -60i32 as i64 as u64);
+        assert_eq!(out, [0x28, 0xc4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        out.clear();
+        super::pb_bytes(&mut out, 1, b"2.0");
+        assert_eq!(out, [0x0a, 3, b'2', b'.', b'0']);
+    }
+}
 
 fn slovak_point(q: &HashMap<String, String>) -> Option<(f64, f64)> {
     let lat: f64 = q.get("lat")?.trim().parse().ok()?;

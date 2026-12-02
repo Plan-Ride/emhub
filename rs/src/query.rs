@@ -157,13 +157,19 @@ fn pinned_spot(t: &Timetable, s: u32, trip: &Trip, k: usize) -> Option<Spot> {
     let stops = &trip.7;
     let end = if k > 0 { segment_end(t, stops[k - 1], s, true) } else if k + 1 < stops.len() { segment_end(t, s, stops[k + 1], false) } else { None }?;
     let mut spots: Vec<(Option<f64>, Option<f64>, String)> = Vec::new();
-    for p in t.places.get(&s).into_iter().flatten() {
+    // 2.14.1: a bus station's platforms from OpenStreetMap are wired by directions only: traces from other sources can
+    // start right on one of them by chance (Zilina AS: every SAD Zilina line on 53)
+    for p in t.places.get(&s).into_iter().flatten().filter(|p| p.get("source").and_then(Value::as_str) != Some("osm-station")) {
         spots.push((p.get("lat").and_then(Value::as_f64), p.get("lon").and_then(Value::as_f64), label(p, "platform")));
     }
     for (c, info) in t.children.get(&s).into_iter().flatten() {
         spots.push((t.lat[*c as usize], t.lon[*c as usize], spot_str(info, "platform")));
     }
-    spots.push((t.lat[s as usize], t.lon[s as usize], String::new()));
+    // a trace drawn to the station's own point says nothing where OpenStreetMap shows its real posts (road_side)
+    let osm = t.places.get(&s).into_iter().flatten().any(|p| p.get("source").and_then(Value::as_str) == Some("osm"));
+    if !osm {
+        spots.push((t.lat[s as usize], t.lon[s as usize], String::new()));
+    }
     spots.into_iter().find_map(|(la, lo, l)| match (la, lo) {
         (Some(la), Some(lo)) if meters(la, lo, end[0], end[1]) <= 2.0 => Some((la, lo, l)),
         _ => None,
@@ -208,6 +214,34 @@ fn kerb_side(t: &Timetable, s: u32, trip: &Trip, k: usize) -> Option<Spot> {
     }
     let (sl, so) = t.point(s)?;
     spots.push((sl, so, String::new()));
+    rightmost(t, s, trip, k, spots, 10.0)
+}
+
+/// OpenStreetMap's posts of a stop (build::add_osm_posts): the one on the bus's side of the road (Slovakia drives on the right).
+fn road_side(t: &Timetable, s: u32, trip: &Trip, k: usize) -> Option<Spot> {
+    let osm: Vec<&Value> = t.places.get(&s).into_iter().flatten().filter(|p| p.get("source").and_then(Value::as_str) == Some("osm")).collect();
+    let posts: Vec<Spot> = osm.iter().map(|p| (num(p.get("lat")), num(p.get("lon")), label(p, "platform"))).collect();
+    if posts.is_empty() {
+        return None;
+    }
+    if posts.len() >= 2 {
+        if let Some(p) = rightmost(t, s, trip, k, posts.clone(), 6.0) {
+            return Some(p);
+        }
+    }
+    // the same side (one before the other) or a single post: the one the bus's road trace ends at
+    let stops = &trip.7;
+    let end = if k > 0 { segment_end(t, stops[k - 1], s, true) } else { None }.or_else(|| if k + 1 < stops.len() { segment_end(t, s, stops[k + 1], false) } else { None });
+    match end {
+        Some(e) => posts.into_iter().min_by(|a, b| meters(a.0, a.1, e[0], e[1]).total_cmp(&meters(b.0, b.1, e[0], e[1]))),
+        None => posts.into_iter().next(),
+    }
+}
+
+/// Of `spots`, the one furthest right of the way from the stop before to the one after; none when they are less than
+/// `spread` metres apart across the road.
+fn rightmost(t: &Timetable, s: u32, trip: &Trip, k: usize, mut spots: Vec<Spot>, spread: f64) -> Option<Spot> {
+    let (sl, _) = t.point(s)?;
     let stops = &trip.7;
     let (before, after) = (stops[k.saturating_sub(1)], stops[(k + 1).min(stops.len() - 1)]);
     if before == after {
@@ -221,7 +255,7 @@ fn kerb_side(t: &Timetable, s: u32, trip: &Trip, k: usize) -> Option<Spot> {
     let lon0 = spots.iter().map(|p| p.1).sum::<f64>() / spots.len() as f64;
     let left: Vec<f64> = spots.iter().map(|p| (dx * (p.0 - lat0) - dy * (p.1 - lon0) * cos) / size * 111_000.0).collect();
     let (lo, hi) = left.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-    if hi - lo < 10.0 {
+    if hi - lo < spread {
         return None;
     }
     let mut best = 0;
@@ -239,6 +273,13 @@ pub fn platform_for(t: &Timetable, s: u32, line: &str, trip: Option<(&Trip, usiz
     let mut heading: Option<HashSet<String>> = None;
     let mut ends: HashSet<String> = HashSet::new();
     if let Some((trip, k)) = trip {
+        // 2.15.0: the trip's own platform (the operator's list, build::add_station_platforms) at the spot with that number
+        let own_platform = &trip.10[k];
+        if !own_platform.is_empty() {
+            if let Some(p) = t.places.get(&s).into_iter().flatten().find(|p| label(p, "platform") == *own_platform) {
+                return Some((num(p.get("lat")), num(p.get("lon")), own_platform.clone()));
+            }
+        }
         if let Some(p) = pinned_spot(t, s, trip, k) {
             return Some(p);
         }
@@ -288,7 +329,7 @@ pub fn platform_for(t: &Timetable, s: u32, line: &str, trip: Option<(&Trip, usiz
     }
     if best.is_none() {
         if let Some((trip, k)) = trip {
-            best = traced_spot(t, s, trip, k).or_else(|| kerb_side(t, s, trip, k));
+            best = road_side(t, s, trip, k).or_else(|| traced_spot(t, s, trip, k)).or_else(|| kerb_side(t, s, trip, k));
         }
     }
     best

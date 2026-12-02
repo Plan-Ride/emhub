@@ -167,17 +167,111 @@ fn trip_run(key: &str) -> Option<(String, String)> {
 }
 
 fn day_type(day: &str) -> Result<&'static str, String> {
-    Ok(match iso_date(day)?.weekday().num_days_from_monday() {
+    let d = iso_date(day)?;
+    if public_holiday(d) {
+        return Ok("sunday");
+    }
+    Ok(match d.weekday().num_days_from_monday() {
         5 => "saturday",
         6 => "sunday",
         _ => "workday",
     })
 }
 
+/// 2.13: a workday in school holidays is its own kind of day (emptier buses, other traffic); others as day_type.
+fn fine_day_type(day: &str) -> Result<&'static str, String> {
+    let kind = day_type(day)?;
+    Ok(if kind == "workday" && school_holiday(iso_date(day)?) { "holiday-workday" } else { kind })
+}
+
+fn easter(year: i32) -> NaiveDate {
+    let (a, b, c) = (year % 19, year / 100, year % 100);
+    let (d, e, g) = (b / 4, b % 4, (8 * b + 13) / 25);
+    let h = (19 * a + b - d - g + 15) % 30;
+    let (i, k) = (c / 4, c % 4);
+    let m = (32 + 2 * e + 2 * i - h - k) % 7;
+    let n = (a + 11 * h + 22 * m) / 451;
+    NaiveDate::from_ymd_opt(year, ((h + m - 7 * n + 114) / 31) as u32, ((h + m - 7 * n + 114) % 31 + 1) as u32).unwrap()
+}
+
+/// Slovak public holidays that are days off, as cis.py has them (17 November a working day since 2025, 8 May and
+/// 15 September in 2026 only).
+pub fn public_holiday(d: NaiveDate) -> bool {
+    let y = d.year();
+    let mut fixed = vec![(1, 1), (1, 6), (5, 1), (5, 8), (7, 5), (8, 29), (9, 15), (11, 1), (11, 17), (12, 24), (12, 25), (12, 26)];
+    if y >= 2025 {
+        fixed.retain(|&x| x != (11, 17));
+    }
+    if y == 2026 {
+        fixed.retain(|&x| x != (5, 8) && x != (9, 15));
+    }
+    let e = easter(y);
+    fixed.contains(&(d.month(), d.day())) || d == e - Duration::days(2) || d == e + Duration::days(1)
+}
+
+/// July, August and the ranges set in Settings (school_holidays), read again every 10 minutes.
+fn school_holiday(d: NaiveDate) -> bool {
+    if matches!(d.month(), 7 | 8) {
+        return true;
+    }
+    static RANGES: std::sync::Mutex<(i64, Vec<(NaiveDate, NaiveDate)>)> = std::sync::Mutex::new((i64::MIN / 2, Vec::new()));
+    let mut r = RANGES.lock().unwrap();
+    if now() - r.0 > 600 {
+        let text = crate::admin::open().map(|c| crate::admin::setting(&c, "school_holidays")).unwrap_or_default();
+        r.1 = holiday_ranges(&text);
+        r.0 = now();
+    }
+    r.1.iter().any(|(a, b)| *a <= d && d <= *b)
+}
+
+/// "2026-12-23 2027-01-07" a line (a single date: that day); lines that don't read are skipped.
+pub fn holiday_ranges(text: &str) -> Vec<(NaiveDate, NaiveDate)> {
+    text.lines().filter_map(|l| {
+        let days: Vec<NaiveDate> = l.split(|c: char| c.is_whitespace() || c == ',')
+            .filter_map(|w| NaiveDate::parse_from_str(w, "%Y-%m-%d").ok()).collect();
+        Some((*days.first()?, *days.last()?))
+    }).collect()
+}
+
+// ---- rain (2.13): daily precipitation around Zvolen and Banska Bystrica, for the usual delay on rainy days
+
+fn rain_days() -> &'static std::sync::Mutex<HashMap<NaiveDate, f64>> {
+    static R: OnceLock<std::sync::Mutex<HashMap<NaiveDate, f64>>> = OnceLock::new();
+    R.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+const RAINY_MM: f64 = 2.0;
+
+/// Every 6 hours: the last 120 days and today from Open-Meteo.
+/// ponytail: one point between Zvolen and Banska Bystrica (where nearly all reports are); per region when other areas get riders.
+pub async fn rain_worker() {
+    loop {
+        let url = "https://api.open-meteo.com/v1/forecast?latitude=48.66&longitude=19.13&daily=precipitation_sum&past_days=120&forecast_days=2&timezone=Europe%2FBratislava";
+        let got: Option<Value> = async { crate::live::client().get(url).timeout(std::time::Duration::from_secs(20)).send().await.ok()?.error_for_status().ok()?.json().await.ok() }.await;
+        if let Some(v) = got {
+            let days = v["daily"]["time"].as_array().cloned().unwrap_or_default();
+            let mm = v["daily"]["precipitation_sum"].as_array().cloned().unwrap_or_default();
+            let mut r = rain_days().lock().unwrap();
+            for (d, m) in days.iter().zip(mm.iter()) {
+                if let (Some(d), Some(m)) = (d.as_str().and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()), m.as_f64()) {
+                    r.insert(d, m);
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+    }
+}
+
+pub fn rainy(day: &str) -> Option<bool> {
+    let d = iso_date(day).ok()?;
+    rain_days().lock().unwrap().get(&d).map(|&mm| mm >= RAINY_MM)
+}
+
 /// This trip's reports on its last runs on the same kind of day, today's left out: [(date, [(delay, exact, stop)])], newest first.
 fn history_reports(key: &str) -> Result<Vec<(String, Vec<(f64, bool, Option<i64>)>)>, String> {
     let Some((trip, day)) = trip_run(key) else { return Ok(Vec::new()) };
     let kind = day_type(&day)?;
+    let fine = fine_day_type(&day)?;
     let parts: Vec<&str> = key.split('|').collect();
     let head = if parts[0] == "sadzv" { parts[..3.min(parts.len())].join("|") } else { parts[..parts.len() - 1].join("|") };
     let (prefix, end) = (format!("{head}|"), format!("{head}}}"));
@@ -196,6 +290,10 @@ fn history_reports(key: &str) -> Result<Vec<(String, Vec<(f64, bool, Option<i64>
                 runs.entry(other_day).or_default().push((delay as f64, EXACT_KINDS.contains(&report_kind.as_str()), stop));
             }
         }
+    }
+    // the same kind of day exactly (a holiday workday with holiday workdays) when there are enough of them
+    if runs.keys().filter(|d| fine_day_type(d).is_ok_and(|f| f == fine)).count() >= HISTORY_MIN_RUNS {
+        runs.retain(|d, _| fine_day_type(d).is_ok_and(|f| f == fine));
     }
     let mut out: Vec<_> = runs.into_iter().collect();
     out.sort_by(|a, b| b.0.cmp(&a.0));
@@ -244,12 +342,18 @@ pub fn trip_history(key: &str) -> Result<Value, String> {
     if reports.len() < HISTORY_MIN_RUNS {
         return Ok(Value::Null);
     }
+    let day = trip_run(key).unwrap().1;
+    // a rainy day: how late it was on the rainy ones among them, when there were enough
+    let wet: Vec<_> = reports.iter().filter(|(d, _)| rainy(d) == Some(true)).cloned().collect();
+    let rain = rainy(&day) == Some(true) && wet.len() >= HISTORY_MIN_RUNS;
+    let reports = if rain { wet } else { reports };
     let recent: Vec<f64> = reports.iter().map(|(_, r)| run_delay(r)).collect();
     Ok(json!({
         "delaySeconds": median(recent.clone()) as i64,
         "runs": recent.len(),
         "lateRuns": recent.iter().filter(|&&d| d >= HISTORY_LATE_S).count(),
-        "dayType": day_type(&trip_run(key).unwrap().1)?,
+        "dayType": fine_day_type(&day)?,
+        "rain": rain,
         "byStop": history_by_stop(&reports),
     }))
 }
@@ -397,4 +501,18 @@ pub fn reported_since(since: i64) -> Result<HashSet<String>, String> {
 /// A write to hub.db on this thread's connection (autocommit, as Python's db()).
 pub fn write(f: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> Result<(), String> {
     with_db(f)
+}
+
+#[cfg(test)]
+mod day_tests {
+    use super::*;
+
+    #[test]
+    fn holidays_and_ranges() {
+        let d = |t: &str| NaiveDate::parse_from_str(t, "%Y-%m-%d").unwrap();
+        assert!(public_holiday(d("2026-12-24")) && public_holiday(d("2026-04-06")) && public_holiday(d("2027-03-26")));
+        assert!(!public_holiday(d("2026-11-17")) && !public_holiday(d("2026-05-08")) && public_holiday(d("2027-05-08")));
+        assert_eq!(holiday_ranges("2026-12-23 2027-01-07\nnonsense\n2027-02-01"),
+                   vec![(d("2026-12-23"), d("2027-01-07")), (d("2027-02-01"), d("2027-02-01"))]);
+    }
 }

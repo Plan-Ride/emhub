@@ -788,12 +788,28 @@ async function renderRiderStats(days = 30) {
         <td data-label="Usual delay"><span class="delay ${x.avgDelay >= 600 ? "very" : x.avgDelay >= 180 ? "late" : "on"}">${mins(x.avgDelay)}</span></td>
         <td data-label="Late">${Math.round(x.lateShare * 100)} %</td><td data-label="By hour">${hours(x.byHour)}</td></tr>`).join("")}</tbody></table></div>`
       : `<p class="muted">No reports in this time.</p>`}
+    <div class="row" style="justify-content:space-between;align-items:baseline;margin-top:20px"><h3 style="margin:0">Punctuality by week</h3>
+      <button class="btn quiet" type="button" id="weekly-csv">Download as CSV</button></div>
+    <p class="muted small" style="max-width:72ch;margin:4px 0 12px">The last 8 weeks, Monday to Sunday: the share of reported trips that were 3 minutes late or more, and their usual delay.</p>
+    ${st.weekly.lines.length ? `<div class="table-wrap"><table class="grid"><thead><tr><th>Line</th>${st.weekly.starts.map((d) => `<th>${esc(d.slice(8, 10) + "." + d.slice(5, 7) + ".")}</th>`).join("")}</tr></thead>
+      <tbody>${st.weekly.lines.map((x) => `<tr><td data-label="Line"><span class="plate line">${esc(x.line)}</span></td>${x.weeks.map((w, i) => `<td data-label="${esc(st.weekly.starts[i])}">${w
+        ? `<span class="delay ${w.lateShare >= 0.3 ? "very" : w.lateShare >= 0.1 ? "late" : "on"}" title="${w.trips} trips, usual ${mins(w.avgDelay)}">${Math.round(w.lateShare * 100)} %</span>`
+        : `<span class="muted">-</span>`}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
+      : `<p class="muted">No reports in the last 8 weeks.</p>`}
     <h3 style="margin-top:20px">How full riders said the buses were</h3>
     ${st.crowd.length ? `<div class="table-wrap"><table class="grid"><thead><tr><th>Line</th><th>Seats free</th><th>Standing</th><th>Full</th></tr></thead>
       <tbody>${st.crowd.map((c) => `<tr><td data-label="Line"><span class="plate line">${esc(c.line)}</span></td><td data-label="Seats free">${c.seats}</td>
         <td data-label="Standing">${c.standing}</td><td data-label="Full">${c.full}</td></tr>`).join("")}</tbody></table></div>`
       : `<p class="muted">No crowding reports in this time.</p>`}`;
   $("#stats-days").onchange = (e) => renderRiderStats(Number(e.target.value));
+  $("#weekly-csv").onclick = () => {
+    const rows = [["line", ...st.weekly.starts.flatMap((d) => [`${d} trips`, `${d} late %`, `${d} usual delay s`])]];
+    for (const x of st.weekly.lines) rows.push([x.line, ...x.weeks.flatMap((w) => (w ? [w.trips, Math.round(w.lateShare * 100), w.avgDelay] : ["", "", ""]))]);
+    const csv = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(new Blob([csv], { type: "text/csv" })), download: `punctuality-${st.weekly.starts[0]}.csv` });
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
 }
 
 // ------------------------------------------------------------------ service notices: on the apps' home screen
@@ -2031,9 +2047,11 @@ async function loadStops() {
     // What was set up by hand: the zone, extra places, and the line to the central station.
     if (s.zone) stops.addLayer(zoneLayer(s.zone, { interactive: false }));
     for (const p of s.places || []) {
-      stops.addLayer(L.circleMarker([p.lat, p.lon], { radius: 4, color: "#fff", weight: 1, fillColor: "#7C3AED", fillOpacity: 1 })
-        .bindTooltip(esc([s.name, p.label, (p.lines || []).join(", ")].filter(Boolean).join(" · "))));
-      stops.addLayer(L.polyline([[s.lat, s.lon], [p.lat, p.lon]], { color: "#7C3AED", weight: 1, dashArray: "3 4", interactive: false }));
+      // 2.13: grey ones are OpenStreetMap's posts, placed automatically until someone saves the stop's places
+      const color = (p.source || "").startsWith("osm") ? "#64748B" : "#7C3AED";
+      stops.addLayer(L.circleMarker([p.lat, p.lon], { radius: 4, color: "#fff", weight: 1, fillColor: color, fillOpacity: 1 })
+        .bindTooltip(esc([s.name, p.platform && `platform ${p.platform}`, p.label, (p.lines || []).join(", "), (p.source || "").startsWith("osm") && "OpenStreetMap", p.platformFrom === "osm" && "number from OpenStreetMap"].filter(Boolean).join(" · "))));
+      stops.addLayer(L.polyline([[s.lat, s.lon], [p.lat, p.lon]], { color, weight: 1, dashArray: "3 4", interactive: false }));
     }
     if (s.parent && at[s.parent]) stops.addLayer(L.polyline([[s.lat, s.lon], [at[s.parent].lat, at[s.parent].lon]], { color: "#0F766E", weight: 2, dashArray: "6 5", interactive: false }));
     // bubblingMouseEvents: a click on a stop isn't also a click on the map (adding a place, a zone corner).
@@ -2086,6 +2104,9 @@ async function showStation(id, center = false) {
     <h3>Places and platforms</h3>
     <p class="muted small">Numbered spots where buses stop (each side of the road, a stand further away). Give each a platform number and its directions: the lines that leave from it and the towns they head for (where they end, or pass on the way). A bus goes to the one whose direction fits it best.</p>
     ${unassignedNote(st)}
+    ${st.places.some((p) => p.source === "osm") ? `<p class="muted small">These places come from OpenStreetMap: each bus stops at the one on its side of the road. Saving places keeps them as your own (then they no longer follow OpenStreetMap).</p>` : ""}
+    ${st.places.some((p) => p.source === "osm-station") ? `<p class="muted small">These platforms, with their numbers, come from OpenStreetMap. Which bus leaves from which one isn't in any timetable: give each platform its directions and buses show that platform. Saving keeps them as your own.</p>` : ""}
+    ${st.places.some((p) => p.platformFrom === "osm") ? `<p class="muted small">Platform numbers left empty here were taken from OpenStreetMap's platform at the same spot. Saving keeps them.</p>` : ""}
     <datalist id="dir-options">${directionOptions(st.serving, ...st.children.map((c) => c.serving))}</datalist>
     <datalist id="pf-options">${platformNumbers(st.serving, ...st.children.map((c) => c.serving))}</datalist>
     <div id="st-places">${st.places.map((p, i) => placeRow(p, i, st.serving)).join("")}</div>
@@ -3105,6 +3126,15 @@ async function renderSettings(flag) {
       </section>
 
       <section class="card wide-card">
+        <h2>School holidays</h2>
+        <p class="muted small">How late a bus usually is counts workdays in school holidays apart from school days (buses are emptier). July and August and public holidays are known already; add the other holidays here, one range a line: first and last day.</p>
+        <form id="holidays-form" class="stack-form">
+          <label class="field">Holidays<textarea name="school_holidays" rows="5" spellcheck="false" placeholder="2026-12-23 2027-01-07&#10;2027-02-01 2027-02-01">${esc(cfg.school_holidays || "")}</textarea></label>
+          <div class="row"><button class="btn" type="submit">Save school holidays</button></div>
+        </form>
+      </section>
+
+      <section class="card wide-card">
         <h2>Authentik (OpenID Connect)</h2>
         <p class="muted small">In Authentik, create an OAuth2/OpenID provider (confidential client) with this redirect URI, then paste its details here.</p>
         <div class="row"><input class="input" readonly value="${esc(cfg.redirect_uri)}" style="flex:1" aria-label="Redirect URI"><button class="btn quiet" type="button" id="copy-redirect">Copy</button></div>
@@ -3208,6 +3238,7 @@ async function renderSettings(flag) {
     renderSettings();
   });
   saveForm($("#oidc-form"), "Authentik settings saved");
+  saveForm($("#holidays-form"), "School holidays saved");
   saveForm($("#mail-form"), "Email settings saved");
   $("#test-oidc").onclick = run($("#test-oidc"), async () => { const r = await api("settings/test-oidc", {}); toast("Connected to " + r.issuer); });
   $("#test-mail").onclick = run($("#test-mail"), async () => { const r = await api("mail/test", {}); toast("Test email sent to " + r.to); });

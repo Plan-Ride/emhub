@@ -243,6 +243,7 @@ async fn main() {
     }
     tokio::spawn(downloads::refresher());
     tokio::spawn(health::backup_worker());
+    tokio::spawn(community::rain_worker());
     tokio::spawn(mailbox::watch());
     let app = axum::Router::new().fallback(api::entry).with_state(hub.clone());
     let addr: SocketAddr = listen.parse().expect("listen address");

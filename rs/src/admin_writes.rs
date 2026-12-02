@@ -634,7 +634,7 @@ fn settings_save(conn: &Connection, raw: &[u8], follow: &mut Vec<Value>) -> Answ
     let mut changes: Vec<(String, String)> = Vec::new();
     for (key, _, _, secret) in crate::admin_views::SETTINGS.iter().chain([&("web_url", "HUB_WEB_URL", "", false)]) {
         let Some(v) = data.get(*key) else { continue };
-        let value = clean(Some(v), if *key == "oidc_role_map" { 4000 } else { 500 });
+        let value = clean(Some(v), if *key == "oidc_role_map" || *key == "school_holidays" { 4000 } else { 500 });
         if *secret && value.is_empty() && !crate::model::truthy(data.get(&format!("{key}_clear"))) {
             continue;
         }

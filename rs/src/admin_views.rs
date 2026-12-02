@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 /// (key, env var, default, secret) of every setting (hub.SETTINGS, in its order).
-pub const SETTINGS: [(&str, &str, &str, bool); 19] = [
+pub const SETTINGS: [(&str, &str, &str, bool); 20] = [
     ("admin_email", "HUB_ADMIN_EMAIL", "", false),
     ("mail_from", "HUB_MAIL_FROM", "Plan&Ride <noreply@karafa.network>", false),
     ("mail_reply_to", "HUB_MAIL_REPLY_TO", "", false),
@@ -28,6 +28,8 @@ pub const SETTINGS: [(&str, &str, &str, bool); 19] = [
     ("oidc_label", "HUB_OIDC_LABEL", "Authentik", false),
     ("oidc_role_map", "HUB_OIDC_ROLE_MAP", "", false),
     ("gtfs_feeds", "HUB_GTFS_FEEDS", DEFAULT_FEEDS, false),
+    // 2.13: school holidays besides July and August, one range a line ("2026-12-23 2027-01-07"), for the usual delay
+    ("school_holidays", "HUB_SCHOOL_HOLIDAYS", "", false),
 ];
 /// timetable.DEFAULT_FEEDS
 pub const DEFAULT_FEEDS: &str = "sad-zvolen-as,sad-lucenec-as,sad-zilina-as,sad-trencin-as,sad-prievidza-as,sad-poprad-as,sad-presov-sk,sad-humenne-as,sad-dunajska-streda-as,arriva-liorbus-as,arriva-michalovce-as,arriva-nitra-as,arriva-nove-zamky-as,arriva-trnava-as,eurobus-as,ids-bk_regional,dpmp,slovak-lines-express-as,regiojet-as,a-express-sro,cestovna-kancelaria-daka,zsr,dpb,mhd-pezinok,mhd-malacky,mhd-topolcany";
@@ -208,7 +210,43 @@ fn rider_stats(conn: &Connection, days: i64) -> Result<Value, String> {
     }).collect();
     crowd_out.sort_by_key(|c| c.0);
     Ok(json!({"days": days, "delays": delays.into_iter().take(200).map(|d| d.2).collect::<Vec<_>>(),
-              "crowd": crowd_out.into_iter().take(100).map(|c| c.1).collect::<Vec<_>>()}))
+              "crowd": crowd_out.into_iter().take(100).map(|c| c.1).collect::<Vec<_>>(), "weekly": weekly(conn)?}))
+}
+
+/// 2.13: each line's last 8 weeks (Monday to Sunday): trips reported, usual delay, share late (3 min or more), by the
+/// trip's last report as in rider_stats. Lines with the most reports first.
+fn weekly(conn: &Connection) -> Result<Value, String> {
+    use chrono::Datelike;
+    let today = crate::model::local_date(now());
+    let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+    let first = monday - chrono::Duration::weeks(7);
+    let since = first.and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono_tz::Europe::Bratislava).earliest().map_or(0, |d| d.timestamp());
+    let last = rows(conn, "SELECT line, delay_s, created_at FROM community_reports c
+                           WHERE created_at>=?1 AND id=(SELECT MAX(id) FROM community_reports WHERE trip_key=c.trip_key)", &[&since])?;
+    let mut lines: HashMap<String, Vec<(i64, i64, i64)>> = HashMap::new(); // per week: trips, late, delay sum
+    for r in &last {
+        let line = r.get("line").and_then(Value::as_str).filter(|l| !l.is_empty()).unwrap_or("?").to_string();
+        let day = crate::model::local_date(r["created_at"].as_i64().unwrap_or(0));
+        let w = ((day - first).num_days() / 7) as usize;
+        if w >= 8 {
+            continue;
+        }
+        let delay = r["delay_s"].as_i64().unwrap_or(0);
+        let x = &mut lines.entry(line).or_insert_with(|| vec![(0, 0, 0); 8])[w];
+        x.0 += 1;
+        x.1 += i64::from(delay >= 180);
+        x.2 += delay;
+    }
+    let mut out: Vec<(i64, Value)> = lines.into_iter().map(|(line, weeks)| {
+        let total: i64 = weeks.iter().map(|w| w.0).sum();
+        let cells: Vec<Value> = weeks.iter().map(|&(n, late, sum)| if n == 0 { Value::Null } else {
+            json!({"trips": n, "avgDelay": (sum as f64 / n as f64).round() as i64, "lateShare": crate::live::round_to(late as f64 / n as f64, 2)})
+        }).collect();
+        (-total, json!({"line": line, "weeks": cells}))
+    }).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1["line"].as_str().cmp(&b.1["line"].as_str())));
+    let starts: Vec<String> = (0..8).map(|i| (first + chrono::Duration::weeks(i)).format("%Y-%m-%d").to_string()).collect();
+    Ok(json!({"starts": starts, "lines": out.into_iter().take(60).map(|x| x.1).collect::<Vec<_>>()}))
 }
 
 fn admins(conn: &Connection, user: &Map<String, Value>) -> Result<Value, String> {

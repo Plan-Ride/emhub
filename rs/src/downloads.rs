@@ -512,6 +512,50 @@ fn changes(old: &Value, new: &Value) -> Value {
            "newStops": sorted(names(new, ns.difference(&os).cloned().collect()), 500), "goneStops": sorted(names(old, os.difference(&ns).cloned().collect()), 500)})
 }
 
+/// 2.14: what looks wrong in the data today, for the admins' mail (each a line; none: nothing).
+fn data_check(t: &crate::model::Timetable, feeds: &IndexMap<String, Option<i64>>, downloads: &HashMap<String, (i64, String)>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some((_, r)) = downloads.get("osm-posts").filter(|d| d.1.starts_with("not read")) {
+        out.push(format!("OpenStreetMap stop posts: {r} (last week's list stays in use)"));
+    }
+    let folder = crate::build::gtfs_dir();
+    for feed in feeds.keys() {
+        let age = std::fs::metadata(folder.join(format!("{feed}.zip"))).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).map(|a| a.as_secs() / 86400);
+        if let Some(days) = age.filter(|&d| d >= 45) {
+            out.push(format!("{feed}: the timetable file hasn't changed for {days} days (is the source still updated?)"));
+        }
+    }
+    // a road trace that starts or ends far from its stop: the stop or the trace is in the wrong place
+    let traces = t.traces();
+    let mut far: Vec<(f64, String)> = Vec::new();
+    for (key, e) in &traces.ends {
+        let Some((a, b)) = key.split_once('>') else { continue };
+        for (sid, p) in [(a, e[0]), (b, e[1])] {
+            let Some(&s) = t.by_id.get(sid) else { continue };
+            let Some((la, lo)) = t.point(s) else { continue };
+            let d = crate::model::meters(la, lo, p[0], p[1]);
+            if d > 300.0 {
+                far.push((d, format!("{} ({key}): {} m", t.names[s as usize], d.round())));
+            }
+        }
+    }
+    far.sort_by(|x, y| y.0.total_cmp(&x.0));
+    if !far.is_empty() {
+        out.push(format!("{} road traces start or end over 300 m from their stop, the worst: {}", far.len(),
+                         far.iter().take(5).map(|f| f.1.as_str()).collect::<Vec<_>>().join("; ")));
+    }
+    let mut used: HashSet<u32> = HashSet::new();
+    for trip in &t.trips {
+        used.extend(trip.7.iter().copied());
+    }
+    let mut lost: Vec<&str> = used.iter().filter(|&&s| t.point(s).is_none()).map(|&s| t.names[s as usize].as_str()).collect();
+    lost.sort();
+    if !lost.is_empty() {
+        out.push(format!("{} stops buses use have no position: {}", lost.len(), lost.iter().take(10).copied().collect::<Vec<_>>().join(", ")));
+    }
+    out
+}
+
 pub fn record_build(t: &crate::model::Timetable, feeds: &IndexMap<String, Option<i64>>) -> Result<(), String> {
     let conn = crate::admin::open()?;
     let e = |x: rusqlite::Error| x.to_string();
@@ -533,6 +577,12 @@ pub fn record_build(t: &crate::model::Timetable, feeds: &IndexMap<String, Option
             conn.execute("UPDATE feed_history SET alerted=1 WHERE day=?1 AND feed=?2", [&day, feed]).map_err(e)?;
         }
     }
+    // 2.14: the day's data check, once a day (the first build after 05:00)
+    let checked: Option<String> = conn.query_row("SELECT value FROM settings WHERE key='data_check_day'", [], |r| r.get(0)).ok();
+    if bratislava().hour() >= 5 && checked.as_deref() != Some(day.as_str()) {
+        alerts.extend(data_check(t, feeds, &downloads));
+        conn.execute("INSERT INTO settings(key, value) VALUES ('data_check_day', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [&day]).map_err(e)?;
+    }
     let now_summary = summary(t);
     let last: Option<String> = conn.query_row("SELECT data FROM build_snapshots ORDER BY built DESC LIMIT 1", [], |r| r.get(0)).ok();
     let ch = last.and_then(|l| serde_json::from_str::<Value>(&l).ok()).map_or(json!({}), |old| changes(&old, &now_summary));
@@ -546,10 +596,54 @@ pub fn record_build(t: &crate::model::Timetable, feeds: &IndexMap<String, Option
         let to = crate::mail::staff_mail(&conn, "timetable")?;
         let items: String = alerts.iter().map(|a| format!("<li>{}</li>", crate::mail::esc(a))).collect();
         let public = std::env::var("HUB_PUBLIC_URL").unwrap_or_else(|_| "http://localhost:8080".into()).trim_end_matches('/').to_string();
-        let body = format!("<p>A timetable feed looks broken after today's update:</p><ul>{items}</ul><p><a href=\"{public}/dashboard#timetable\">Open the timetable in emHUB</a></p>");
-        crate::mail::queue_mail(&to, "emHUB: a timetable feed looks broken", &body, None, "");
+        let body = format!("<p>The timetable needs a look after today's update:</p><ul>{items}</ul><p><a href=\"{public}/dashboard#timetable\">Open the timetable in emHUB</a></p>");
+        crate::mail::queue_mail(&to, "emHUB: the timetable needs a look", &body, None, "");
     }
     Ok(())
+}
+
+// ---- OpenStreetMap's bus stop posts (build::add_osm_posts)
+
+const OVERPASS: [&str; 2] = ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter"];
+const POSTS_QUERY: &str = "[out:json][timeout:300];area[\"ISO3166-1\"=\"SK\"][admin_level=2]->.sk;(node[\"highway\"=\"bus_stop\"](area.sk);node[\"public_transport\"=\"platform\"][\"bus\"=\"yes\"](area.sk);node[\"public_transport\"=\"platform\"][\"trolleybus\"=\"yes\"](area.sk););out;";
+
+/// osm-posts.json, asked again once a week (Overpass is often busy: a failure keeps last week's).
+async fn osm_posts(folder: &Path) -> Result<bool, String> {
+    let path = folder.join("osm-posts.json");
+    let age = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok());
+    if age.is_some_and(|a| a.as_secs() < 7 * 86400) {
+        return Ok(false);
+    }
+    let mut last = String::new();
+    for attempt in 0..4u64 {
+        let url = OVERPASS[attempt as usize % OVERPASS.len()];
+        let got = crate::live::client().post(url).form(&[("data", POSTS_QUERY)]).header("User-Agent", "emhub (Plan&Ride)")
+            .timeout(std::time::Duration::from_secs(360)).send().await.and_then(|r| r.error_for_status());
+        match got {
+            Ok(r) => match r.json::<Value>().await {
+                Ok(v) => {
+                    let posts: Vec<Value> = v["elements"].as_array().into_iter().flatten().filter_map(|n| {
+                        let tags = &n["tags"];
+                        let text = |k: &str| tags.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+                        let number = [text("local_ref"), text("ref")].into_iter().find(|r| !r.is_empty() && r.len() <= 6).unwrap_or_default();
+                        Some(json!([n["lat"].as_f64()?, n["lon"].as_f64()?, text("name"), number]))
+                    }).collect();
+                    if posts.len() < 5000 {
+                        return Err(format!("only {} posts came, keeping the old list", posts.len()));
+                    }
+                    let tmp = path.with_extension("tmp");
+                    std::fs::write(&tmp, serde_json::to_string(&posts).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+                    log(&format!("OpenStreetMap: {} bus stop posts", posts.len()));
+                    return Ok(true);
+                }
+                Err(e) => last = e.to_string(),
+            },
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30 * (attempt + 1))).await;
+    }
+    Err(last)
 }
 
 // ---- the refresh (timetable.update, refresher)
@@ -585,6 +679,16 @@ async fn update(fetch_feeds: bool) {
         Err(e) => {
             log(&format!("city buses not read: {e}"));
             state().lock().unwrap().downloads.insert(CITY_FEED.into(), (now(), format!("not read: {e}")));
+        }
+    }
+    if fetch_feeds {
+        match osm_posts(&folder).await {
+            Ok(true) => { state().lock().unwrap().downloads.insert("osm-posts".into(), (now(), "read".into())); }
+            Ok(false) => {}
+            Err(e) => {
+                log(&format!("OpenStreetMap posts not read: {e}"));
+                state().lock().unwrap().downloads.insert("osm-posts".into(), (now(), format!("not read: {e}")));
+            }
         }
     }
     if let Some(h) = crate::tt::holder() {
