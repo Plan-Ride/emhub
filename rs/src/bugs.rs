@@ -248,7 +248,7 @@ pub fn submit(raw: &[u8], allow: &mut dyn FnMut(&str, &str) -> bool, ip: &str) -
             "INSERT INTO bugs(created_at, updated_at, status, category, title, description, name, email, platform, app_version, device, logs, consent_at, kind, lang)
              VALUES (?1,?2,'new',?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             rusqlite::params![t, t, category, title, description, one_line(data.get("name"), 120), email, one_line(data.get("platform"), 20),
-                              one_line(data.get("appVersion"), 40), one_line(data.get("device"), 200), logs, t, kind, lang],
+                              with_code(&one_line(data.get("appVersion"), 40), data.get("versionCode"), &logs), one_line(data.get("device"), 200), logs, t, kind, lang],
         )?;
         id = c.last_insert_rowid();
         for blob in &shots {
@@ -276,10 +276,41 @@ pub fn submit(raw: &[u8], allow: &mut dyn FnMut(&str, &str) -> bool, ip: &str) -
     Ok((201, json!({"id": id, "code": format!("EM-{id:04}")}), Some(id)))
 }
 
+/// "2.20.0" -> "2.20.0 (54)": the build's version code, sent as versionCode or read from the log's first line
+/// ("testEM 2.20.0 (54) on ..."), so reports from two builds of one version can be told apart.
+pub fn with_code(version: &str, code: Option<&Value>, logs: &str) -> String {
+    if version.is_empty() || version.contains('(') {
+        return version.to_string();
+    }
+    let code = code.and_then(Value::as_i64).map(|c| c.to_string()).or_else(|| {
+        let line = logs.lines().next()?;
+        let rest = &line[line.find(&format!(" {version} ("))? + version.len() + 3..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        (!digits.is_empty() && rest[digits.len()..].starts_with(')')).then_some(digits)
+    });
+    code.map_or_else(|| version.to_string(), |c| format!("{version} ({c})"))
+}
+
 pub fn one_line_pub(v: Option<&Value>, limit: usize) -> String {
     one_line(v, limit)
 }
 
 pub fn images_pub(v: Option<&Value>) -> Result<Vec<Vec<u8>>, String> {
     images(v)
+}
+
+#[cfg(test)]
+mod version_code_tests {
+    use super::with_code;
+    use serde_json::json;
+
+    #[test]
+    fn adds_the_build_code() {
+        assert_eq!(with_code("2.20.0", None, "testEM 2.20.0 (54) on samsung SM-S928B
+..."), "2.20.0 (54)");
+        assert_eq!(with_code("2.20.0", Some(&json!(55)), ""), "2.20.0 (55)");
+        assert_eq!(with_code("2.20.0", None, "no header"), "2.20.0");
+        assert_eq!(with_code("2.20.0 (54)", Some(&json!(55)), ""), "2.20.0 (54)");
+        assert_eq!(with_code("web 2.20.0", None, ""), "web 2.20.0");
+    }
 }
