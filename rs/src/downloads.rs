@@ -327,6 +327,25 @@ fn fill_stops(stops: &[(i64, i64)], run: Option<&[(i64, i64)]>) -> Vec<(i64, i64
     }).collect()
 }
 
+/// Each (line id, route)'s longest trip in the newest saved day before `today` (a file name), as a run.
+fn earlier_runs(folder: &Path, today: &str) -> HashMap<(String, String), Vec<Stop3>> {
+    let mut names: Vec<String> = std::fs::read_dir(folder).into_iter().flatten().filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("sadzv-") && n.ends_with(".json") && n.as_str() < today).collect();
+    names.sort();
+    let Some(data) = names.last().and_then(|n| std::fs::read(folder.join(n)).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+        return HashMap::new();
+    };
+    let mut out: HashMap<(String, String), Vec<Stop3>> = HashMap::new();
+    for t in data["trips"].as_array().into_iter().flatten() {
+        let run: Vec<Stop3> = t["stops"].as_array().into_iter().flatten().enumerate().map(|(i, s)| (int_of(&s[0]), int_of(&s[1]), i as i64 + 1)).collect();
+        let key = (crate::build::py_str(&t["lineId"]), crate::build::py_str(&t["route"]));
+        if out.get(&key).is_none_or(|r| r.len() < run.len()) {
+            out.insert(key, run);
+        }
+    }
+    out
+}
+
 /// Today's sadzv timetable as sadzv-YYYYMMDD.json (sadzv.collect): Ok(true) when a new day was saved.
 pub async fn collect(folder: &Path) -> Result<bool, String> {
     let day = crate::model::local_date(now());
@@ -423,6 +442,16 @@ pub async fn collect(folder: &Path) -> Result<bool, String> {
             runs.insert(key.clone(), run);
         }
     }
+    // 3 Dec: sadzv answered most routes with no stops, every trip kept only the 2-3 platforms it was listed on:
+    // a route without a run takes its whole run from the last day that has one
+    let earlier = earlier_runs(folder, &day.format("sadzv-%Y%m%d.json").to_string());
+    let mut reused = 0;
+    for (key, run) in runs.iter_mut() {
+        if run.is_none() {
+            *run = earlier.get(key).cloned();
+            reused += usize::from(run.is_some());
+        }
+    }
     let fetched = runs.clone();
     let stop_of: HashMap<i64, Plat> = plats.values().map(|p| (p.0, p.clone())).collect();
     let mut bridged = IndexMap::new();
@@ -468,8 +497,9 @@ pub async fn collect(folder: &Path) -> Result<bool, String> {
     for old in days.iter().take(days.len().saturating_sub(KEEP_DAYS)) {
         let _ = std::fs::remove_file(old);
     }
-    log(&format!("sadzv: {n} city bus trips of {} lines from {} platforms{}", lines.len(), plats.len() - failed,
-                 if failed > 0 { format!(" ({failed} failed)") } else { String::new() }));
+    log(&format!("sadzv: {n} city bus trips of {} lines from {} platforms{}{}", lines.len(), plats.len() - failed,
+                 if failed > 0 { format!(" ({failed} failed)") } else { String::new() },
+                 if reused > 0 { format!(", {reused} routes' stops from an earlier day") } else { String::new() }));
     Ok(true)
 }
 
@@ -795,4 +825,24 @@ pub fn log_build(lines: &[String], t: &crate::model::Timetable, feeds: usize, fa
     }
     log(&format!("loaded {} trips, {} stations from {feeds} feeds in {secs:.0} s{}", t.trips.len(), t.names.len(),
                  if failed.is_empty() { String::new() } else { format!("; failed: {}", failed.join(", ")) }));
+}
+
+#[cfg(test)]
+mod earlier_run_tests {
+    #[test]
+    fn a_route_without_stops_takes_the_last_days_run() {
+        let dir = std::env::temp_dir().join(format!("emhub-runs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = |stops: &str| format!(r#"{{"trips":[{{"lineId":910009193,"route":"6008","stops":{stops}}}]}}"#);
+        std::fs::write(dir.join("sadzv-20261201.json"), day("[[1,0],[2,60]]")).unwrap();
+        std::fs::write(dir.join("sadzv-20261202.json"), day("[[1,0],[2,60],[3,120]]")).unwrap();
+        std::fs::write(dir.join("sadzv-20261203.json"), day("[[1,0]]")).unwrap();
+        let runs = super::earlier_runs(&dir, "sadzv-20261203.json");
+        let run = &runs[&("910009193".to_string(), "6008".to_string())];
+        assert_eq!(run.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(), [(1, 0), (2, 60), (3, 120)]);
+        // today's trip listed on two platforms gets the whole run, shifted to its own times
+        let filled = super::fill_stops(&[(2, 1000), (3, 1060)], Some(&run.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>()));
+        assert_eq!(filled, [(1, 940), (2, 1000), (3, 1060)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
